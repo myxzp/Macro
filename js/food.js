@@ -8,6 +8,7 @@ import {
 } from './core.js';
 import { pickImage, savePhoto, deletePhoto, openPhotoViewer } from './photos.js';
 import { photoUrl as photoUrlFor } from './core.js';
+import { photoRead, openDescribe } from './ai.js';
 import { uid } from './db.js';
 
 // ------------------------------------------------------------------ helpers
@@ -19,6 +20,7 @@ export function unitOptions(f) {
   return o;
 }
 export function servingText(e) {
+  if (e.estimate) return e.unitLabel;
   if (e.quick) return e.name === 'Quick add' ? '' : 'Quick add';
   if (e.unit === 'base') return `${fmt(e.qty, 1)} ${e.unitLabel}`;
   return e.qty === 1 ? e.unitLabel : `${fmt(e.qty, 2)} × ${e.unitLabel}`;
@@ -173,6 +175,8 @@ export function searchPanel(ctx) {
       <button class="chip" data-a="newfood">${icon('edit')} New food</button>
       <button class="chip" data-a="recipe">${icon('book')} New recipe</button>
       <button class="chip" data-a="scan">${icon('barcode')} Scan</button>
+      <button class="chip" data-a="aiphoto">${icon('camera')} Photo of label or meal</button>
+      <button class="chip" data-a="describe">${icon('edit')} Type what you ate</button>
     </div>
     <div class="results">${results()}</div>`;
 
@@ -197,6 +201,8 @@ export function searchPanel(ctx) {
   A.newfood = () => openFoodEditor({ meal: ctx.meal, day: ctx.day, onDone: ctx.onDone, name: st.q.trim() });
   A.recipe = () => openRecipeEditor({});
   A.scan = () => openScanner({ meal: ctx.meal, day: ctx.day });
+  A.aiphoto = () => photoRead({ meal: ctx.meal, day: ctx.day });
+  A.describe = () => openDescribe({ meal: ctx.meal, day: ctx.day });
   A.tpl = async t => {
     const tp = S.templates.find(x => x.id === t.dataset.id); if (!tp) return;
     await applyTemplate(tp, ctx.meal, ctx.day);
@@ -384,7 +390,7 @@ export function openQuickAdd({ meal, day = S.day, entry = null, onDone } = {}) {
     n.kcal = g('#qk') ?? (n.protein !== null || n.carbs !== null || n.fat !== null ? (n.protein || 0) * 4 + (n.carbs || 0) * 4 + (n.fat || 0) * 9 : null);
     if (!(n.kcal > 0)) { sh.el.querySelector('#qhint').style.color = 'var(--danger)'; return; }
     const name = sh.el.querySelector('#qn').value.trim() || 'Quick add';
-    await saveEntry({ id: entry?.id || uid(), day: entry?.day || day, at: entry?.at || Date.now(), meal: st.meal, foodId: null, name, brand: null, qty: 1, unit: 'quick', unitLabel: 'Quick add', amount: 0, n, quick: true });
+    await saveEntry({ id: entry?.id || uid(), day: entry?.day || day, at: entry?.at || Date.now(), meal: st.meal, foodId: null, name, brand: null, qty: 1, unit: 'quick', unitLabel: entry?.estimate ? entry.unitLabel : 'Quick add', amount: entry?.amount || 0, n, quick: true, estimate: !!entry?.estimate });
     sh.close(); render(); toast(entry ? 'Saved' : `Added to ${mealById(st.meal).name}`); onDone?.();
   };
 }
@@ -393,17 +399,19 @@ export function openQuickAdd({ meal, day = S.day, entry = null, onDone } = {}) {
 
 const EXTRA = [['fibre', 'Fibre', 'g'], ['sugar', 'Sugars', 'g'], ['addedSugar', 'Added sugars', 'g'], ['satFat', 'Saturated fat', 'g'], ['sodium', 'Sodium', 'mg'], ['cholesterol', 'Cholesterol', 'mg'], ['potassium', 'Potassium', 'mg']];
 
-export function openFoodEditor({ food = null, barcode = null, name = '', meal, day = S.day, onDone, onSaved, fromScan = false } = {}) {
-  const f = food || {};
-  const st = { basis: f.basis || 'g', per: 'serving' in st0(f) ? 'serving' : '100' };
-  function st0(x) { return x.id ? {} : { serving: 1 }; }
+export function openFoodEditor(opts = {}) {
+  const { food = null, prefill = null, barcode = null, name = '', meal, day = S.day, onDone, onSaved, fromScan = false } = opts;
+  const f = food || prefill || {};
+  const st = { basis: f.basis || 'g', per: prefill ? prefill._per : food ? '100' : 'serving' };
   const sv = f.servings?.[0];
   // For an existing food values are shown per 100; for a new food from a label, per serving is the default.
   const val = k => { const v = f.per100?.[k]; return v === null || v === undefined ? '' : +v.toFixed(2); };
   const sh = openSheet({
     label: 'Food', full: false,
-    render: () => `${sheetHead(food ? 'Edit food' : fromScan ? 'Add this product' : 'New food')}
-      ${fromScan ? `<div class="notice" style="margin-bottom:var(--s4)">${icon('barcode')}<div>We couldn't find barcode <b>${esc(barcode)}</b>. Enter it once from the nutrition label and it will be found instantly next time.</div></div>` : ''}
+    render: () => `${sheetHead(food ? 'Edit food' : prefill ? 'Check the label' : fromScan ? 'Add this product' : 'New food')}
+      ${prefill ? `<div class="notice good" style="margin-bottom:var(--s4)">${icon('check')}<div>Read from your photo. <b>Check each number against the label</b>, add a name, then save.</div></div>`
+        : fromScan ? `<div class="notice" style="margin-bottom:var(--s4)">${icon('barcode')}<div>We couldn't find barcode <b>${esc(barcode)}</b>. Enter it once from the nutrition label and it will be found instantly next time.</div></div>` : ''}
+      ${!food ? `<button class="btn" style="width:100%;margin-bottom:var(--s4)" data-a="readlabel">${icon('camera')} ${prefill ? 'Read the label again' : 'Fill in from a photo of the label'}</button>` : ''}
       <div class="stack">
         <label class="field"><span>Name</span><input class="input" id="en" value="${esc(f.name || name)}" placeholder="e.g. Oat granola" required></label>
         <div class="grid2">
@@ -450,6 +458,11 @@ export function openFoodEditor({ food = null, barcode = null, name = '', meal, d
   });
   sh.actions.basis = t => { const o = keep(); st.basis = t.dataset.v; sh.refresh(); restore(o); };
   sh.actions.per = t => { const o = keep(); st.per = t.dataset.v; sh.refresh(); restore(o); };
+  sh.actions.readlabel = () => photoRead({ mode: 'label', onLabel: pre => {
+    const o = keep();
+    sh.close();
+    openFoodEditor({ ...opts, prefill: { ...pre, name: o.en || pre.name, brand: o.eb || pre.brand || null, barcode: o.ebc || barcode } });
+  } });
   sh.actions.archive = async () => {
     if (await confirmBox('Remove this food?', 'It will disappear from search. Past log entries keep their values.', 'Remove', true)) {
       food.archived = true; await saveFood(food); sh.close(); render(); toast('Food removed');
@@ -471,7 +484,7 @@ export function openFoodEditor({ food = null, barcode = null, name = '', meal, d
     const out = {
       ...(food || {}), id: food?.id || uid(), name: nm, brand: q('#eb').value.trim() || null, barcode: bc ? C.canonicalGtin(bc) : null,
       source: food?.source === 'off' || food?.source === 'usda' ? food.source : 'custom', basis: st.basis, per100,
-      derived: food?.derived?.filter(k => per100[k] !== null && food.per100?.[k] === per100[k]) || [],
+      derived: (food || prefill)?.derived?.filter(k => per100[k] !== null && (st.per === 'serving' || (food || prefill).per100?.[k] === per100[k])) || [],
       servings: serving > 0 ? [{ label: `${svName || '1 serving'} (${fmt(serving)} ${st.basis})`, amount: serving }] : [],
       packageAmount: pkg > 0 ? pkg : null, quality: C.isIncomplete(per100) ? 'incomplete' : 'complete',
       photoId: st.photoId || food?.photoId || null,
@@ -608,7 +621,7 @@ export function openScanner({ meal, day = S.day } = {}) {
       <div class="scan-top"><button class="icon-btn" data-a="close" aria-label="Close scanner">${icon('close')}</button>
         <button class="icon-btn" data-a="torch" aria-label="Torch" id="torch" hidden>${icon('torch')}</button></div>
       <p class="scan-hint" id="hint">Point at a barcode</p>
-      <form class="scan-manual" data-submit="manual"><input class="input" inputmode="numeric" placeholder="Or type the barcode" aria-label="Barcode number" id="man"><button class="btn small" style="background:#fff;color:#000">Find</button></form>`,
+      <form class="scan-manual" data-submit="manual"><button type="button" class="icon-btn" style="background:rgba(255,255,255,.16);color:#fff;flex:none" data-a="aiphoto" aria-label="Photo of a label or meal">${icon('camera')}</button><input class="input" inputmode="numeric" placeholder="Or type the barcode" aria-label="Barcode number" id="man"><button class="btn small" style="background:#fff;color:#000">Find</button></form>`,
   });
   const hint = t => { sh.el.querySelector('#hint').textContent = t; };
   async function handle(code) {
@@ -636,6 +649,7 @@ export function openScanner({ meal, day = S.day } = {}) {
     const fs = openFoodSheet(res.food, { meal, day, onDone: () => sh.close() });
     const prev = fs.onClose; fs.onClose = () => { prev?.(); busy = false; hint('Point at a barcode'); };
   }
+  sh.actions.aiphoto = () => { busy = true; scanner?.stop(); sh.close(); photoRead({ meal, day }); };
   sh.actions.manual = () => {
     const raw = sh.el.querySelector('#man').value.replace(/\D/g, '');
     const code = C.canonicalGtin(raw);

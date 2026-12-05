@@ -6,6 +6,7 @@ import {
   meals, mealById, settings, imperial, profile, activePlan, targets, dayEntries, dayWater, latestWeight, today,
   dayLabel, longDate, shortDate, kgOut, kgNum, kgIn, wUnit, mlOut, num, load, shareOrDownload, foodImage, photoUrl,
 } from './core.js';
+import { aiReady, photoRead, openDescribe } from './ai.js';
 import { addMealPhoto, thumbStrip, mealPhotos, openPhotoViewer, openPhotoDiary, allMealPhotoIds, storageUsed } from './photos.js';
 import {
   openAddSheet, openFoodSheet, openQuickAdd, servingText, saveTemplate, copyEntries, searchPanel, openScanner,
@@ -138,7 +139,21 @@ Object.assign(ACT, {
     await saveIn('water', S.water, { id: uid(), day: S.day, at: Date.now(), ml: 250 }); render();
   },
   mealmenu: t => openMealMenu(t.dataset.id),
-  mealphoto: t => addMealPhoto(S.day, t.dataset.id),
+  mealphoto: t => {
+    const meal = t.dataset.id, day = S.day;
+    const sh = openSheet({
+      label: 'Meal photo',
+      render: () => `${sheetHead(`${mealById(meal).name}`)}<div class="card list">
+        <button class="item" data-a="est">${icon('bolt')}<div><b>Estimate calories from a photo</b><div class="sub">AI guesses each food and portion — you check and adjust${aiReady() ? '' : ' · needs a free key'}</div></div></button>
+        <button class="item" data-a="desc">${icon('edit')}<div><b>Type what you ate, with grams</b><div class="sub">e.g. “200 g rice, 150 g chicken” — macros worked out for you</div></div></button>
+        <button class="item" data-a="label">${icon('book')}<div><b>Read a nutrition label</b><div class="sub">Copies the numbers from a pack into a new food</div></div></button>
+        <button class="item" data-a="only">${icon('camera')}<div><b>Just save a photo</b><div class="sub">Adds it to your photo diary, nothing else</div></div></button></div>`,
+    });
+    sh.actions.est = () => { sh.close(); photoRead({ mode: 'meal', meal, day }); };
+    sh.actions.label = () => { sh.close(); photoRead({ mode: 'label', meal, day }); };
+    sh.actions.desc = () => { sh.close(); openDescribe({ meal, day }); };
+    sh.actions.only = () => { sh.close(); addMealPhoto(day, meal); };
+  },
   photo: t => {
     const p = S.photos.find(x => x.id === t.dataset.id); if (!p) return;
     const ids = mealPhotos(p.day, p.meal).map(x => x.id);
@@ -383,6 +398,12 @@ export function renderSettings() {
       <p class="sub">Barcodes use Open Food Facts (free, no key). Every product you scan is saved here so it works offline next time.</p>
     </section>
 
+    <div class="section-label">Photo reading (AI)</div>
+    <section class="card stack">
+      <label class="field"><span>Google AI key (free)</span><input class="input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key" value="${esc(st.aiKey || '')}" data-c="aikey"></label>
+      <p class="sub">Lets Macro read nutrition labels and estimate meals from photos. Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (Create API key → copy → paste here). Photos you read are sent to Google; on the free tier Google may use them to improve its products. The key stays on this phone.</p>
+    </section>
+
     <div class="section-label">Your data</div>
     <section class="card list">
       <button class="item" data-a="csv">${icon('copy')} Export logs as CSV</button>
@@ -395,7 +416,7 @@ export function renderSettings() {
     ${standalone ? '' : `<div class="notice">${icon('warn')}<div><b>Add Macro to your Home Screen.</b> In Safari tap Share → “Add to Home Screen”, then always open it from the icon. The Home Screen app keeps its own data, separate from this Safari tab.</div></div>`}
 
     <div class="section-label">About</div>
-    <section class="card"><p class="sub" style="margin:0">Macro · version 1.0. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
+    <section class="card"><p class="sub" style="margin:0">Macro · version 1.3. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
     </div>`;
 }
 
@@ -432,6 +453,7 @@ export const CHANGE = {
     const [h, m] = (el.value || '00:00').split(':').map(Number);
     await setKV('meals', meals().map(x => (x.id === el.dataset.id ? { ...x, start: h * 60 + m } : x)));
   },
+  aikey: async el => { await setKV('settings', { ...settings(), aiKey: el.value.trim() }); toast(el.value.trim() ? 'Photo reading is ready' : 'AI key removed'); },
   usdakey: async el => { await setKV('settings', { ...settings(), usdaKey: el.value.trim() }); toast(el.value.trim() ? 'USDA key saved' : 'USDA key removed'); },
   restore: async el => {
     const file = el.files?.[0]; if (!file) return;

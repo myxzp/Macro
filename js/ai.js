@@ -1,0 +1,326 @@
+// Photo reading with Google Gemini (free tier, the user's own key):
+//  • a nutrition label → the numbers are read into a new food, for the user to check and save;
+//  • a plate of food → an editable estimate of each item's portion and macros.
+// Nothing is logged without the user confirming it.
+import * as C from './calc.js';
+import {
+  S, esc, fmt, icon, openSheet, sheetHead, toast, render, setKV, settings, meals, mealById, saveEntry, num, today,
+} from './core.js';
+import { pickImage, compress, savePhoto } from './photos.js';
+import { uid } from './db.js';
+
+const BASE = 'https://generativelanguage.googleapis.com/v1beta';
+export const aiKey = () => settings().aiKey || '';
+export const aiReady = () => !!aiKey();
+
+export class AiError extends Error { constructor(kind, msg) { super(msg); this.kind = kind; } }
+
+// ------------------------------------------------------------------ model discovery (names change often, so ask Google)
+
+const SKIP = /(lite|image|tts|live|audio|embed|robotics|translate|transcribe|omni|computer|thinking-exp|learnlm|gemma|aqa)/i;
+async function models(key) {
+  const cached = S.kv.aiModels;
+  if (cached?.key === key && Date.now() - cached.at < 7 * 864e5 && cached.list?.length) return cached.list;
+  let list = [];
+  try {
+    const r = await fetch(`${BASE}/models?pageSize=200&key=${encodeURIComponent(key)}`);
+    if (r.status === 400 || r.status === 403) throw new AiError('key', 'Google refused your AI key. Check it in Settings.');
+    const j = await r.json();
+    const all = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''));
+    const ver = n => parseFloat((n.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+    const flash = all.filter(n => /flash/i.test(n) && !SKIP.test(n));
+    flash.sort((a, b) => (/latest/.test(b) - /latest/.test(a)) || (/preview|exp/.test(a) - /preview|exp/.test(b)) || ver(b) - ver(a));
+    const lite = all.filter(n => /flash-lite/i.test(n) && !/image|tts|live|audio/i.test(n)).sort((a, b) => ver(b) - ver(a));
+    list = [...flash, ...lite];
+  } catch (e) { if (e instanceof AiError) throw e; }
+  if (!list.length) list = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-flash-lite-latest'];
+  await setKV('aiModels', { key, at: Date.now(), list });
+  return list;
+}
+
+const blobToBase64 = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
+
+const PROMPT = `You are a precise nutrition assistant inside a calorie-tracking app. Look at the photo and answer with JSON only.
+
+First decide "kind":
+- "label": the photo shows a nutrition facts table / nutrition information panel (any language; Saudi labels are often Arabic + English).
+- "meal": the photo shows food or drink to be eaten (a plate, bowl, snack, drink, restaurant meal).
+- "other": neither.
+
+If kind = "label": copy the numbers EXACTLY as printed. Do not estimate or invent anything. Use null for anything not printed.
+  Prefer the "per 100 g" or "per 100 ml" column when the label has one; otherwise use the per-serving column.
+  "label": {
+    "productName": string|null (from the pack if visible),
+    "basis": "100g" | "100ml" | "serving",
+    "servingSize": number|null (grams or ml of one serving, if printed),
+    "servingUnit": "g" | "ml",
+    "kcal": number|null (if only kJ is printed, put null here and fill "kj"),
+    "kj": number|null,
+    "protein": number|null, "carbs": number|null, "fat": number|null,
+    "fibre": number|null, "sugar": number|null, "addedSugar": number|null, "satFat": number|null,
+    "sodiumMg": number|null (convert g to mg if printed in g), "saltG": number|null,
+    "cholesterolMg": number|null, "potassiumMg": number|null
+  }
+
+If kind = "meal": identify each separate food or drink and estimate a realistic portion in grams (or ml for drinks) from what is visible (plate size, utensils, typical servings). Give nutrition for THAT portion, using standard food-composition values. Include cooking oil/sauces you can see.
+  "items": [ { "name": string (short, specific, e.g. "White rice, cooked"), "grams": number, "kcal": number, "protein": number, "carbs": number, "fat": number } ],
+  "confidence": "low" | "medium" | "high",
+  "note": string (one short sentence about what is uncertain, e.g. hidden oil or portion size)
+
+Always include "kind". Numbers are plain numbers without units.`;
+
+const TEXT_PROMPT = `You are a precise nutrition assistant inside a calorie-tracking app. The user lists what they are eating, usually with weights. Answer with JSON only:
+{ "kind": "meal", "items": [ { "name": string (short, specific), "grams": number, "kcal": number, "protein": number, "carbs": number, "fat": number } ], "confidence": "low"|"medium"|"high", "note": string }
+Rules: one item per food. When the user gives a weight or amount (g, kg, ml, cups, tbsp, pieces), use it exactly and convert to grams. When no amount is given, use a typical single portion and say so in "note". Assume weights are as eaten (cooked) unless the user says raw/dry. Use standard food-composition values (e.g. USDA) for that exact amount. Numbers are plain numbers.`;
+
+/** Sends a photo (or just text) to Gemini and returns the parsed JSON. */
+export async function analyse(blob, hint = '') {
+  const key = aiKey();
+  if (!key) throw new AiError('nokey', 'Add your free Google AI key in Settings to use photo reading.');
+  if (!navigator.onLine) throw new AiError('offline', "You're offline. Photo reading needs the internet.");
+  const weightsRule = '\nIf the user gives a weight or amount for any item, use that exact amount for it and estimate only the others.';
+  const parts = blob
+    ? [{ inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }, { text: PROMPT + (hint ? `\n\nThe user adds this correction or detail — follow it: "${hint.slice(0, 400)}"${weightsRule}` : '') }]
+    : [{ text: `${TEXT_PROMPT}\n\nThe user is eating: "${hint.slice(0, 800)}"` }];
+  const body = {
+    contents: [{ role: 'user', parts }],
+    generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
+  };
+  const list = await models(key);
+  let last = null;
+  for (const m of list.slice(0, 4)) {
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 45000);
+    try {
+      const r = await fetch(`${BASE}/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(key)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal,
+      });
+      clearTimeout(timer);
+      if (r.status === 400 || r.status === 403) {
+        const t = await r.text();
+        if (/API key|API_KEY|permission/i.test(t)) throw new AiError('key', 'Google refused your AI key. Check it in Settings.');
+        last = new AiError('server', 'Google could not read this photo. Try another photo.'); continue;
+      }
+      if (r.status === 404) { last = new AiError('server', 'No suitable Google AI model was available.'); continue; }
+      if (r.status === 429) { last = new AiError('rate', "Google's free limit is used up for now. Try again in a minute (or tomorrow if it keeps happening)."); continue; }
+      if (r.status >= 500) { last = new AiError('server', 'Google AI is busy right now. Try again shortly.'); continue; }
+      const j = await r.json();
+      const text = (j.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      const json = parseJson(text);
+      if (!json) { last = new AiError('server', 'The answer could not be read. Try again.'); continue; }
+      if (S.kv.aiModels?.list?.[0] !== m) await setKV('aiModels', { ...S.kv.aiModels, list: [m, ...list.filter(x => x !== m)] });
+      return json;
+    } catch (e) {
+      clearTimeout(timer);
+      if (e instanceof AiError && e.kind === 'key') throw e;
+      last = e.name === 'AbortError' ? new AiError('timeout', 'Google AI took too long. Try again.') : e instanceof AiError ? e : new AiError('server', navigator.onLine ? 'Could not reach Google AI. Try again.' : "You're offline.");
+    }
+  }
+  throw last || new AiError('server', 'Could not read this photo.');
+}
+
+export function parseJson(text) {
+  if (!text) return null;
+  const t = text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+  try { return JSON.parse(t); } catch { /* try to cut out an object */ }
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch { /* give up */ } }
+  return null;
+}
+
+const n0 = v => { const x = typeof v === 'string' ? parseFloat(v) : v; return typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : null; };
+
+/** Label JSON → prefill for the food editor (values exactly as read; conversions marked). */
+export function labelToPrefill(L) {
+  const raw = C.emptyNutrients();
+  const derived = [];
+  raw.kcal = n0(L.kcal);
+  if (raw.kcal === null && n0(L.kj) !== null) { raw.kcal = Math.round(C.kjToKcal(n0(L.kj))); derived.push('kcal'); }
+  for (const k of ['protein', 'carbs', 'fat', 'fibre', 'sugar', 'addedSugar', 'satFat']) raw[k] = n0(L[k]);
+  raw.sodium = n0(L.sodiumMg);
+  if (raw.sodium === null && n0(L.saltG) !== null) { raw.sodium = Math.round(C.saltToSodiumMg(n0(L.saltG))); derived.push('sodium'); }
+  raw.cholesterol = n0(L.cholesterolMg); raw.potassium = n0(L.potassiumMg);
+  const basis = L.basis === '100ml' || L.servingUnit === 'ml' ? 'ml' : 'g';
+  const ss = n0(L.servingSize);
+  return {
+    name: (L.productName || '').toString().slice(0, 80), basis, per100: raw, derived,
+    servings: ss ? [{ label: `1 serving (${fmt(ss)} ${basis})`, amount: ss }] : [],
+    _per: L.basis === 'serving' ? 'serving' : '100', _fromLabel: true,
+  };
+}
+
+/** Meal JSON → clean item list. */
+export function mealItems(j) {
+  return (j.items || []).map(i => ({
+    name: String(i.name || 'Food').slice(0, 60), grams: n0(i.grams) || 0,
+    base: { grams: n0(i.grams) || 0, kcal: n0(i.kcal) ?? 0, protein: n0(i.protein) ?? 0, carbs: n0(i.carbs) ?? 0, fat: n0(i.fat) ?? 0 },
+  })).filter(i => i.base.kcal > 0 || i.grams > 0);
+}
+export function itemNutrients(i) {
+  const f = i.base.grams > 0 ? i.grams / i.base.grams : 1;
+  const n = C.emptyNutrients();
+  for (const k of ['kcal', 'protein', 'carbs', 'fat']) n[k] = i.base[k] * f;
+  return n;
+}
+
+// ------------------------------------------------------------------ UI flows
+
+/**
+ * Entry point. mode: 'any' (label or meal), 'label' (fill a food), 'meal'.
+ * Must be called directly from a tap (opens the camera / library).
+ */
+export function photoRead({ mode = 'any', meal, day = S.day, barcode = null, onLabel, file = null } = {}) {
+  const go = async f => {
+    const loading = openSheet({
+      label: 'Reading photo',
+      render: () => `<div class="sheet-head"><h2>${mode === 'label' ? 'Reading the label…' : 'Looking at your photo…'}</h2></div>
+        <p class="sub">This takes a few seconds.</p><div class="skel"></div><div class="skel" style="height:110px"></div><div class="skel"></div>`,
+    });
+    let blob, j;
+    try {
+      ({ blob } = await compress(f));
+      j = await analyse(blob);
+    } catch (e) {
+      loading.close();
+      if (e.kind === 'nokey') return openAiSetup();
+      return toast(e.message || 'Could not read this photo.');
+    }
+    loading.close();
+    const kind = j.kind === 'label' && j.label ? 'label' : j.kind === 'meal' && j.items?.length ? 'meal' : 'other';
+    if (kind === 'label' && mode !== 'meal') {
+      const pre = labelToPrefill(j.label);
+      if (onLabel) return onLabel(pre);
+      const { openFoodEditor } = await import('./food.js');
+      return openFoodEditor({ prefill: pre, barcode, meal, day });
+    }
+    if (kind === 'meal' && mode !== 'label') return openEstimate({ items: mealItems(j), confidence: j.confidence, note: j.note, blob, meal, day });
+    toast(mode === 'label' ? "Couldn't find a nutrition label in that photo. Try a closer, straighter shot." : mode === 'meal' ? "Couldn't recognise food in that photo." : "Couldn't find food or a nutrition label in that photo.");
+  };
+  if (!aiReady()) return openAiSetup();
+  if (file) return go(file);
+  pickImage(false, go);
+}
+
+export function openEstimate({ items, confidence, note, blob, meal, day, text = '' }) {
+  const st = { items, meal: meal || C.mealForTime(meals()).id, hint: text, busy: false };
+  const thumb = blob ? URL.createObjectURL(blob) : null;
+  const tot = () => C.total(st.items.map(itemNutrients));
+  const sh = openSheet({
+    label: 'Meal estimate',
+    onClose: () => { if (thumb) setTimeout(() => URL.revokeObjectURL(thumb), 1000); },
+    render: () => {
+      const t = tot();
+      return `${sheetHead('Meal estimate')}
+        <div class="row-flex" style="align-items:flex-start">
+          ${thumb ? `<img src="${thumb}" alt="Your meal photo" style="width:88px;height:88px;border-radius:14px;object-fit:cover;flex:none">` : `<div class="icon-btn tint" style="width:56px;height:56px;flex:none">${icon('bowl')}</div>`}
+          <div class="grow"><div class="big num" style="font-size:2.2rem" id="et">${fmt(t.kcal.value)}</div><div class="sub">kcal estimated</div>
+            <div style="margin-top:6px" id="em"><span class="dots"><span class="dot P">${fmt(t.protein.value)} g</span><span class="dot Cb">${fmt(t.carbs.value)} g</span><span class="dot F">${fmt(t.fat.value)} g</span></span></div></div></div>
+        <div class="notice" style="margin-top:var(--s3)">${icon('warn')}<div>An AI estimate${confidence ? ` (${esc(confidence)} confidence)` : ''}. ${blob ? 'Portions are guesses — type your real grams in the boxes below.' : 'Check the grams below.'} ${note ? esc(note) : ''}</div></div>
+        <div class="card" style="margin-top:var(--s3);padding-block:var(--s1)" id="eitems">${rows()}</div>
+        <form class="row-flex" style="margin-top:var(--s3)" data-submit="retry">
+          <input class="input grow" placeholder="${blob ? 'Fix it: e.g. “rice 200 g, chicken 150 g”' : 'Change what you ate'}" aria-label="Correction or weights for the estimate" data-i="hint" value="${esc(st.hint)}">
+          <button class="btn small" ${st.busy ? 'disabled' : ''}>${st.busy ? '…' : 'Redo'}</button></form>
+        <div class="chips" role="group" aria-label="Meal" style="margin-top:var(--s3)">${meals().map(m => `<button class="chip" data-a="meal" data-id="${esc(m.id)}" aria-pressed="${m.id === st.meal}">${esc(m.name)}</button>`).join('')}</div>
+        ${blob ? '<p class="sub">Your photo is also saved to this meal in your photo diary.</p>' : ''}
+        <div class="sticky-foot"><button class="btn primary" data-a="save" ${st.items.length ? '' : 'disabled'}>Add to ${esc(mealById(st.meal).name)}</button></div>`;
+    },
+  });
+  function rows() {
+    return st.items.length ? st.items.map((i, idx) => {
+      const n = itemNutrients(i);
+      return `<div class="rowbtn" style="cursor:default"><div class="grow"><div class="name">${esc(i.name)}</div>
+          <div class="meta"><span data-k="${idx}">${fmt(n.kcal)} kcal</span><span class="dots"><span class="dot P">${fmt(n.protein)}</span><span class="dot Cb">${fmt(n.carbs)}</span><span class="dot F">${fmt(n.fat)}</span></span></div></div>
+        <input class="input" style="width:80px;text-align:right" inputmode="decimal" aria-label="Grams of ${esc(i.name)}" data-i="g" data-idx="${idx}" value="${Math.round(i.grams)}"><span class="sub">g</span>
+        <button class="icon-btn" data-a="rm" data-idx="${idx}" aria-label="Remove ${esc(i.name)}">${icon('close')}</button></div>`;
+    }).join('') : '<div class="empty-meal">No items left.</div>';
+  }
+  const paintTotals = () => {
+    const t = tot();
+    sh.el.querySelector('#et').textContent = fmt(t.kcal.value);
+    sh.el.querySelector('#em').innerHTML = `<span class="dots"><span class="dot P">${fmt(t.protein.value)} g</span><span class="dot Cb">${fmt(t.carbs.value)} g</span><span class="dot F">${fmt(t.fat.value)} g</span></span>`;
+  };
+  sh.inputs.g = el => {
+    const i = st.items[+el.dataset.idx]; i.grams = num(el.value) || 0;
+    const n = itemNutrients(i);
+    el.closest('.rowbtn').querySelector('.meta').innerHTML = `<span>${fmt(n.kcal)} kcal</span><span class="dots"><span class="dot P">${fmt(n.protein)}</span><span class="dot Cb">${fmt(n.carbs)}</span><span class="dot F">${fmt(n.fat)}</span></span>`;
+    paintTotals();
+  };
+  sh.inputs.hint = el => { st.hint = el.value; };
+  sh.actions.rm = t => { st.items.splice(+t.dataset.idx, 1); sh.refresh(); };
+  sh.actions.meal = t => { st.meal = t.dataset.id; sh.refresh(); };
+  sh.actions.retry = async () => {
+    if (st.busy) return;
+    st.busy = true; sh.refresh();
+    try {
+      if (!blob && !st.hint.trim()) { st.busy = false; sh.refresh(); return; }
+      const j = await analyse(blob, st.hint);
+      if (j.items?.length) { st.items = mealItems(j); confidence = j.confidence; note = j.note; }
+      else toast("Couldn't redo the estimate for that photo.");
+    } catch (e) { toast(e.message); }
+    st.busy = false; sh.refresh();
+  };
+  sh.actions.save = async () => {
+    for (const i of st.items) {
+      const n = itemNutrients(i);
+      for (const k of ['kcal', 'protein', 'carbs', 'fat']) n[k] = Math.round(n[k] * 10) / 10;
+      await saveEntry({ id: uid(), day, at: Date.now(), meal: st.meal, foodId: null, name: i.name, brand: null, qty: 1, unit: 'quick', unitLabel: `AI estimate · ${Math.round(i.grams)} g`, amount: i.grams, n, quick: true, estimate: true });
+    }
+    if (blob) { try { await savePhoto(new File([blob], 'meal.jpg', { type: 'image/jpeg' }), { kind: 'meal', day, meal: st.meal }); } catch { /* photo optional */ } }
+    sh.close(); render(); toast(`Added ${st.items.length} item${st.items.length > 1 ? 's' : ''} to ${mealById(st.meal).name}`);
+  };
+  return sh;
+}
+
+/** Type what you're eating, with grams → editable estimate. */
+export function openDescribe({ meal, day = S.day } = {}) {
+  if (!aiReady()) return openAiSetup();
+  const st = { meal: meal || C.mealForTime(meals()).id, busy: false };
+  const sh = openSheet({
+    label: 'Type what you ate',
+    render: () => `${sheetHead('Type what you ate')}
+      <form class="stack" data-submit="go">
+        <label class="field"><span>Foods and amounts — one per line or separated by commas</span>
+          <textarea class="input" id="dt" rows="5" style="padding:12px 16px;min-height:130px;resize:vertical" placeholder="200 g cooked rice&#10;150 g grilled chicken breast&#10;1 tbsp olive oil&#10;1 medium apple"></textarea></label>
+        <p class="sub">Give grams where you know them — those are used exactly. Anything without an amount gets a typical portion that you can change.</p>
+        <div class="chips" role="group" aria-label="Meal">${meals().map(m => `<button type="button" class="chip" data-a="meal" data-id="${esc(m.id)}" aria-pressed="${m.id === st.meal}">${esc(m.name)}</button>`).join('')}</div>
+        <button class="btn primary" ${st.busy ? 'disabled' : ''}>${st.busy ? 'Working it out…' : 'Work out the macros'}</button>
+      </form>`,
+  });
+  sh.actions.meal = t => { st.meal = t.dataset.id; sh.el.querySelectorAll('[data-a=meal]').forEach(b => b.setAttribute('aria-pressed', b.dataset.id === st.meal)); };
+  sh.actions.go = async () => {
+    const text = sh.el.querySelector('#dt').value.trim();
+    if (text.length < 2 || st.busy) return;
+    st.busy = true; sh.el.querySelector('button.primary').disabled = true; sh.el.querySelector('button.primary').textContent = 'Working it out…';
+    try {
+      const j = await analyse(null, text);
+      const items = mealItems(j);
+      if (!items.length) throw new AiError('empty', "Couldn't work out those foods. Try naming them more specifically.");
+      sh.close();
+      openEstimate({ items, confidence: j.confidence, note: j.note, blob: null, meal: st.meal, day, text });
+    } catch (e) {
+      st.busy = false; const b = sh.el.querySelector('button.primary'); b.disabled = false; b.textContent = 'Work out the macros';
+      toast(e.message || 'Something went wrong.');
+    }
+  };
+}
+
+/** Shown when a photo feature is used before a key is set. */
+export function openAiSetup() {
+  const sh = openSheet({
+    label: 'Set up photo reading',
+    render: () => `${sheetHead('Set up photo reading')}
+      <p style="margin-top:0">Photo reading uses Google's free AI. You need a free key — it takes about 2 minutes:</p>
+      <ol style="padding-left:1.2em;margin:0 0 var(--s4)">
+        <li>Open <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> and sign in with a Google account.</li>
+        <li>Tap <b>Create API key</b>, then copy it.</li>
+        <li>Paste it here.</li></ol>
+      <label class="field"><span>Google AI key</span><input class="input" id="ak" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key"></label>
+      <p class="sub">Photos you read are sent to Google. On the free tier, Google may use them to improve its products, so avoid photos with personal details. The key is stored only on this phone.</p>
+      <button class="btn primary" data-a="save">Save key</button>`,
+  });
+  sh.actions.save = async () => {
+    const v = sh.el.querySelector('#ak').value.trim();
+    if (v.length < 20) { toast('That key looks too short.'); return; }
+    await setKV('settings', { ...settings(), aiKey: v });
+    sh.close(); render(); toast('Photo reading is ready');
+  };
+}

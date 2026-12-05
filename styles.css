@@ -212,7 +212,7 @@ details.why p { margin: var(--s2) 0; color: var(--sub); font-size: .92rem; }
 .stat b { display: block; font-family: var(--round); font-size: 1.35rem; font-variant-numeric: tabular-nums; }
 
 /* Settings list */
-.list .item { display: flex; align-items: center; gap: var(--s3); min-height: 52px; border-top: 1px solid var(--line); width: 100%; text-align: left; }
+.list .item { display: flex; align-items: center; gap: var(--s3); min-height: 52px; padding: 10px 0; border-top: 1px solid var(--line); width: 100%; text-align: left; }
 .list .item:first-child { border-top: 0; }
 .list .item .chev { color: var(--sub); margin-left: auto; }
 .offline-pill { position: fixed; top: calc(env(safe-area-inset-top) + 6px); left: 50%; transform: translateX(-50%); z-index: 60; background: #2c2c2e; color: #fff; font-size: .75rem; font-weight: 600; padding: 4px 12px; border-radius: 12px; }
