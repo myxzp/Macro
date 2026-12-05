@@ -1,5 +1,5 @@
 // Offline app shell. Bump VERSION whenever any app file changes so phones pick up the update.
-const VERSION = 'macro-v1.5.0';
+const VERSION = 'macro-v1.5.2';
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/core.js', 'js/calc.js', 'js/db.js', 'js/api.js', 'js/food.js', 'js/plan.js', 'js/views.js', 'js/scanner.js', 'js/photos.js', 'js/ai.js', 'js/restaurants.js', 'js/restaurant-data.js',
