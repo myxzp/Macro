@@ -7,6 +7,7 @@ import {
   dayLabel, longDate, shortDate, kgOut, kgNum, kgIn, wUnit, mlOut, num, load, shareOrDownload, foodImage, photoUrl,
 } from './core.js';
 import { aiReady, photoRead, openDescribe } from './ai.js';
+import { openRestaurants } from './restaurants.js';
 import { addMealPhoto, thumbStrip, mealPhotos, openPhotoViewer, openPhotoDiary, allMealPhotoIds, storageUsed } from './photos.js';
 import {
   openAddSheet, openFoodSheet, openQuickAdd, servingText, saveTemplate, copyEntries, searchPanel, openScanner,
@@ -145,6 +146,7 @@ Object.assign(ACT, {
       label: 'Meal photo',
       render: () => `${sheetHead(`${mealById(meal).name}`)}<div class="card list">
         <button class="item" data-a="est">${icon('bolt')}<div><b>Estimate calories from a photo</b><div class="sub">AI guesses each food and portion — you check and adjust${aiReady() ? '' : ' · needs a free key'}</div></div></button>
+        <button class="item" data-a="rest">${icon('bowl')}<div><b>Restaurant meal</b><div class="sub">Al Baik, Kudu, McDonald's, Starbucks… calories looked up for you</div></div></button>
         <button class="item" data-a="desc">${icon('edit')}<div><b>Type what you ate, with grams</b><div class="sub">e.g. “200 g rice, 150 g chicken” — macros worked out for you</div></div></button>
         <button class="item" data-a="label">${icon('book')}<div><b>Read a nutrition label</b><div class="sub">Copies the numbers from a pack into a new food</div></div></button>
         <button class="item" data-a="only">${icon('camera')}<div><b>Just save a photo</b><div class="sub">Adds it to your photo diary, nothing else</div></div></button></div>`,
@@ -152,6 +154,7 @@ Object.assign(ACT, {
     sh.actions.est = () => { sh.close(); photoRead({ mode: 'meal', meal, day }); };
     sh.actions.label = () => { sh.close(); photoRead({ mode: 'label', meal, day }); };
     sh.actions.desc = () => { sh.close(); openDescribe({ meal, day }); };
+    sh.actions.rest = () => { sh.close(); openRestaurants({ meal, day }); };
     sh.actions.only = () => { sh.close(); addMealPhoto(day, meal); };
   },
   photo: t => {
@@ -416,7 +419,7 @@ export function renderSettings() {
     ${standalone ? '' : `<div class="notice">${icon('warn')}<div><b>Add Macro to your Home Screen.</b> In Safari tap Share → “Add to Home Screen”, then always open it from the icon. The Home Screen app keeps its own data, separate from this Safari tab.</div></div>`}
 
     <div class="section-label">About</div>
-    <section class="card"><p class="sub" style="margin:0">Macro · version 1.4. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
+    <section class="card"><p class="sub" style="margin:0">Macro · version 1.5. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
     </div>`;
 }
 

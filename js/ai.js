@@ -93,14 +93,26 @@ export async function analyse(blob, hint = '', saved = []) {
   const parts = blob
     ? [{ inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }, { text: PROMPT + (hint ? `\n\nThe user adds this correction or detail — follow it: "${hint.slice(0, 400)}"${weightsRule}` : '') + savedBlock(saved) }]
     : [{ text: `${TEXT_PROMPT}${savedBlock(saved)}\n\nThe user is eating: "${hint.slice(0, 800)}"` }];
-  const body = {
-    contents: [{ role: 'user', parts }],
-    generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
-  };
+  return (await callGemini(parts)).json;
+}
+
+/**
+ * One Gemini request, trying the available Flash models in order.
+ * search: let the model look things up with Google Search (for restaurant calories); falls back to no search.
+ * Returns { json, sources: [{title, uri}] }.
+ */
+export async function callGemini(parts, { search = false } = {}) {
+  const key = aiKey();
+  if (!key) throw new AiError('nokey', 'Add your free Google AI key in Settings to use AI features.');
+  if (!navigator.onLine) throw new AiError('offline', "You're offline. This needs the internet.");
   const list = await models(key);
-  let last = null;
-  for (const m of list.slice(0, 4)) {
-    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 45000);
+  let last = null, useSearch = search;
+  for (let attempt = 0, mi = 0; attempt < 5 && mi < Math.min(4, list.length); attempt++) {
+    const m = list[mi];
+    const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.2 } };
+    if (useSearch) body.tools = [{ google_search: {} }];
+    else body.generationConfig.responseMimeType = 'application/json';
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 60000);
     try {
       const r = await fetch(`${BASE}/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(key)}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal,
@@ -108,25 +120,30 @@ export async function analyse(blob, hint = '', saved = []) {
       clearTimeout(timer);
       if (r.status === 400 || r.status === 403) {
         const t = await r.text();
-        if (/API key|API_KEY|permission/i.test(t)) throw new AiError('key', 'Google refused your AI key. Check it in Settings.');
-        last = new AiError('server', 'Google could not read this photo. Try another photo.'); continue;
+        if (/API key|API_KEY/i.test(t)) throw new AiError('key', 'Google refused your AI key. Check it in Settings.');
+        if (useSearch) { useSearch = false; continue; } // search not allowed for this key/model: answer without it
+        last = new AiError('server', 'Google could not handle this request. Try again.'); mi++; continue;
       }
-      if (r.status === 404) { last = new AiError('server', 'No suitable Google AI model was available.'); continue; }
-      if (r.status === 429) { last = new AiError('rate', "Google's free limit is used up for now. Try again in a minute (or tomorrow if it keeps happening)."); continue; }
-      if (r.status >= 500) { last = new AiError('server', 'Google AI is busy right now. Try again shortly.'); continue; }
+      if (r.status === 429 && useSearch) { useSearch = false; continue; } // search quota used up: answer from knowledge
+      if (r.status === 404) { last = new AiError('server', 'No suitable Google AI model was available.'); mi++; continue; }
+      if (r.status === 429) { last = new AiError('rate', "Google's free limit is used up for now. Try again in a minute (or tomorrow if it keeps happening)."); mi++; continue; }
+      if (r.status >= 500) { last = new AiError('server', 'Google AI is busy right now. Try again shortly.'); mi++; continue; }
       const j = await r.json();
-      const text = (j.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      const cand = j.candidates?.[0];
+      const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
       const json = parseJson(text);
-      if (!json) { last = new AiError('server', 'The answer could not be read. Try again.'); continue; }
+      if (!json) { last = new AiError('server', 'The answer could not be read. Try again.'); mi++; continue; }
       if (S.kv.aiModels?.list?.[0] !== m) await setKV('aiModels', { ...S.kv.aiModels, list: [m, ...list.filter(x => x !== m)] });
-      return json;
+      const sources = (cand?.groundingMetadata?.groundingChunks || []).map(c => c.web).filter(w => w?.uri).map(w => ({ title: String(w.title || '').slice(0, 60), uri: w.uri }));
+      return { json, sources, searched: useSearch };
     } catch (e) {
       clearTimeout(timer);
       if (e instanceof AiError && e.kind === 'key') throw e;
       last = e.name === 'AbortError' ? new AiError('timeout', 'Google AI took too long. Try again.') : e instanceof AiError ? e : new AiError('server', navigator.onLine ? 'Could not reach Google AI. Try again.' : "You're offline.");
+      mi++;
     }
   }
-  throw last || new AiError('server', 'Could not read this photo.');
+  throw last || new AiError('server', 'Something went wrong. Try again.');
 }
 
 export function parseJson(text) {

@@ -9,12 +9,13 @@ import {
 import { pickImage, savePhoto, deletePhoto, openPhotoViewer } from './photos.js';
 import { photoUrl as photoUrlFor } from './core.js';
 import { photoRead, openDescribe } from './ai.js';
+import { openRestaurants, openRestaurant, findRestaurants } from './restaurants.js';
 import { uid } from './db.js';
 
 // ------------------------------------------------------------------ helpers
 
 export function unitOptions(f) {
-  const o = [{ v: 'base', l: f.basis === 'ml' ? 'ml' : 'g' }];
+  const o = f.portionOnly ? [] : [{ v: 'base', l: f.basis === 'ml' ? 'ml' : 'g' }];
   (f.servings || []).forEach((s, i) => o.push({ v: 's' + i, l: s.label }));
   if (f.packageAmount > 0) o.push({ v: 'pkg', l: f.source === 'recipe' ? `whole recipe (${fmt(f.packageAmount)} ${f.basis})` : `package (${fmt(f.packageAmount)} ${f.basis})` });
   return o;
@@ -90,7 +91,7 @@ export function recents(mealId) {
   return [...score.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([id]) => S.foods.get(id)).filter(f => !f.archived);
 }
 
-const sourceName = f => ({ off: 'Open Food Facts', usda: 'USDA', custom: 'My food', recipe: 'Recipe' }[f.source] || '');
+const sourceName = f => ({ off: 'Open Food Facts', usda: 'USDA', custom: 'My food', recipe: 'Recipe', restaurant: 'Restaurant' }[f.source] || '');
 
 // ------------------------------------------------------------------ search panel (used by Search tab and the Add sheet)
 
@@ -127,7 +128,7 @@ export function searchPanel(ctx) {
       if (st.seg === 'recent') { const r = recents(ctx.meal); body = r.length ? list(r, 'id') : emptyBox('bowl', 'Foods you log will appear here for one-tap adding.'); }
       if (st.seg === 'fav') { const r = [...S.foods.values()].filter(f => f.fav && !f.archived); body = r.length ? list(r, 'id') : emptyBox('star', 'Tap the star on any food to keep it here.'); }
       if (st.seg === 'mine') {
-        const r = [...S.foods.values()].filter(f => (f.source === 'custom' || f.source === 'recipe') && !f.archived).sort((a, b) => a.name.localeCompare(b.name));
+        const r = [...S.foods.values()].filter(f => (f.source === 'custom' || f.source === 'recipe' || f.source === 'restaurant') && !f.archived).sort((a, b) => a.name.localeCompare(b.name));
         body = r.length ? list(r, 'id') : emptyBox('edit', 'Create foods and recipes for things you make often.', '<button class="btn small" data-a="newfood">New food</button>');
       }
       if (st.seg === 'meals') body = S.templates.length ? S.templates.map(t => {
@@ -140,7 +141,9 @@ export function searchPanel(ctx) {
     }
     const loc = localMatches(st.q);
     const key = settings().usdaKey;
-    let h = `<div class="section-label">Your foods</div><div class="card" style="margin-top:var(--s2);padding-block:var(--s1)">${loc.length ? list(loc, 'id') : '<div class="empty-meal">No saved foods match.</div>'}</div>`;
+    const rs = findRestaurants(st.q, 4);
+    let h = rs.length ? `<div class="section-label">Restaurants</div><div class="card" style="margin-top:var(--s2);padding-block:var(--s1)">${rs.map(r => `<button class="rowbtn" data-a="rest" data-id="${esc(r.id)}" data-q="${esc(st.q)}"><div class="rest-mark">${esc(r.name[0])}</div><div class="grow"><div class="name">${esc(r.name)} <span class="sub" lang="ar">${esc(r.ar)}</span></div><div class="meta">Browse the menu or type what you ordered</div></div>${icon('right', 'sub')}</button>`).join('')}</div>` : '';
+    h += `<div class="section-label">Your foods</div><div class="card" style="margin-top:var(--s2);padding-block:var(--s1)">${loc.length ? list(loc, 'id') : '<div class="empty-meal">No saved foods match.</div>'}</div>`;
     if (key) {
       h += `<div class="section-label">USDA generic foods</div><div class="card" style="margin-top:var(--s2);padding-block:var(--s1)">${
         st.usdaLoading ? '<div class="skel"></div><div class="skel"></div><div class="skel"></div>'
@@ -175,6 +178,7 @@ export function searchPanel(ctx) {
       <button class="chip" data-a="newfood">${icon('edit')} New food</button>
       <button class="chip" data-a="recipe">${icon('book')} New recipe</button>
       <button class="chip" data-a="scan">${icon('barcode')} Scan</button>
+      <button class="chip" data-a="rests">${icon('bowl')} Restaurants</button>
       <button class="chip" data-a="aiphoto">${icon('camera')} Photo of label or meal</button>
       <button class="chip" data-a="describe">${icon('edit')} Type what you ate</button>
     </div>
@@ -202,6 +206,8 @@ export function searchPanel(ctx) {
   A.recipe = () => openRecipeEditor({});
   A.scan = () => openScanner({ meal: ctx.meal, day: ctx.day });
   A.aiphoto = () => photoRead({ meal: ctx.meal, day: ctx.day });
+  A.rests = () => openRestaurants({ meal: ctx.meal, day: ctx.day, onDone: ctx.onDone });
+  A.rest = t => { const r = findRestaurants(t.dataset.q, 20).find(x => x.id === t.dataset.id); if (r) openRestaurant(r, { meal: ctx.meal, day: ctx.day, onDone: ctx.onDone }); };
   A.describe = () => openDescribe({ meal: ctx.meal, day: ctx.day });
   A.tpl = async t => {
     const tp = S.templates.find(x => x.id === t.dataset.id); if (!tp) return;
@@ -260,7 +266,7 @@ function labelTable(n, derived = []) {
 export function openFoodSheet(food, { meal, day = S.day, entry = null, onDone } = {}) {
   const p = entry ? { qty: entry.qty, unit: entry.unit } : defaultPortion(food);
   const st = { qty: p.qty, unit: p.unit, meal: entry?.meal || meal || C.mealForTime(meals()).id };
-  if (!unitOptions(food).some(o => o.v === st.unit)) { st.unit = 'base'; st.qty = 100; }
+  if (!unitOptions(food).some(o => o.v === st.unit)) { if (food.portionOnly) { st.unit = 's0'; st.qty = 1; } else { st.unit = 'base'; st.qty = 100; } }
   const live = () => C.scale(food.per100, C.resolveAmount(food, st.qty, st.unit) ?? 0);
 
   const sh = openSheet({
@@ -273,6 +279,7 @@ export function openFoodSheet(food, { meal, day = S.day, entry = null, onDone } 
           <button class="icon-btn" data-a="close" aria-label="Close">${icon('close')}</button></div>
         <p class="sub" style="margin-top:-12px">${[food.brand, sourceName(food), food.barcode].filter(Boolean).map(esc).join(' · ')}</p>
         ${foodImage(food, 'full') ? `<button class="product-hero" data-a="viewimg" aria-label="View product picture"><img src="${esc(foodImage(food, 'full'))}" alt="Picture of ${esc(food.name)}"></button>` : ''}
+        ${food.source === 'restaurant' ? `<div class="notice ${food.kcalSource === 'official' ? 'good' : ''}" style="margin-bottom:var(--s2)">${icon(food.kcalSource === 'official' ? 'check' : 'warn')}<div>${food.kcalSource === 'official' ? `<b>Official calories</b>${food.sourceName ? ` from ${esc(food.sourceName)}` : ''}.` : '<b>AI estimate</b> — no official figure was found.'} ${food.macroSource === 'official' ? 'Macros are official too.' : 'Protein, carbs and fat are estimated.'} ${esc(food.aiNote || '')}</div></div>` : ''}
         ${food.quality === 'incomplete' ? `<div class="notice">${icon('warn')}<div>Some values are missing for this product. Unknown values show as “—”.${food.source !== 'recipe' ? ' <button class="btn ghost small" style="padding:0;min-height:32px" data-a="editfood">Fill in from the label</button>' : ''}</div></div>` : ''}
         <div class="stack" style="margin-top:var(--s3)">
           <div class="card" style="text-align:center">
@@ -483,7 +490,7 @@ export function openFoodEditor(opts = {}) {
     const pkg = num(q('#epk').value);
     const out = {
       ...(food || {}), id: food?.id || uid(), name: nm, brand: q('#eb').value.trim() || null, barcode: bc ? C.canonicalGtin(bc) : null,
-      source: food?.source === 'off' || food?.source === 'usda' ? food.source : 'custom', basis: st.basis, per100,
+      source: ['off', 'usda', 'restaurant'].includes(food?.source) ? food.source : 'custom', basis: st.basis, per100,
       derived: (food || prefill)?.derived?.filter(k => per100[k] !== null && (st.per === 'serving' || (food || prefill).per100?.[k] === per100[k])) || [],
       servings: serving > 0 ? [{ label: `${svName || '1 serving'} (${fmt(serving)} ${st.basis})`, amount: serving }] : [],
       packageAmount: pkg > 0 ? pkg : null, quality: C.isIncomplete(per100) ? 'incomplete' : 'complete',

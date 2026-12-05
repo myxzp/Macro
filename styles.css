@@ -236,3 +236,5 @@ details.why p { margin: var(--s2) 0; color: var(--sub); font-size: .92rem; }
 .viewer-wrap .nav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; }
 .viewer-wrap .nav.prev { left: 10px; } .viewer-wrap .nav.next { right: 10px; }
 .viewer-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 40px 20px calc(env(safe-area-inset-bottom) + 20px); background: linear-gradient(transparent, rgba(0,0,0,.75)); }
+
+.rest-mark { width: 40px; height: 40px; border-radius: 12px; flex: none; display: grid; place-items: center; font-family: var(--round); font-weight: 800; font-size: 1.1rem; background: var(--accent-soft); color: var(--accent); }
