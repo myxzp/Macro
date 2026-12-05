@@ -73,15 +73,26 @@ const TEXT_PROMPT = `You are a precise nutrition assistant inside a calorie-trac
 { "kind": "meal", "items": [ { "name": string (short, specific), "grams": number, "kcal": number, "protein": number, "carbs": number, "fat": number } ], "confidence": "low"|"medium"|"high", "note": string }
 Rules: one item per food. When the user gives a weight or amount (g, kg, ml, cups, tbsp, pieces), use it exactly and convert to grams. When no amount is given, use a typical single portion and say so in "note". Assume weights are as eaten (cooked) unless the user says raw/dry. Use standard food-composition values (e.g. USDA) for that exact amount. Numbers are plain numbers.`;
 
+/** The user's saved foods (exact label values), most used first — the AI links items to them by number. */
+export function savedFoods() {
+  return [...S.foods.values()].filter(f => !f.archived && f.per100?.kcal !== null && f.per100?.kcal !== undefined)
+    .sort((a, b) => (b.useCount || 0) - (a.useCount || 0) || (b.lastUsed || 0) - (a.lastUsed || 0)).slice(0, 150);
+}
+function savedBlock(list) {
+  if (!list.length) return '';
+  return `\n\nThe user's SAVED FOODS (numbered). When an item is clearly one of these (same product or same homemade food, any language), add "saved": <its number> to that item and still give its "grams"; otherwise "saved": null. Saved foods have exact label values, so prefer them over generic estimates.\n` +
+    list.map((f, i) => `${i + 1}. ${f.name}${f.brand ? ' — ' + f.brand : ''}`).join('\n');
+}
+
 /** Sends a photo (or just text) to Gemini and returns the parsed JSON. */
-export async function analyse(blob, hint = '') {
+export async function analyse(blob, hint = '', saved = []) {
   const key = aiKey();
   if (!key) throw new AiError('nokey', 'Add your free Google AI key in Settings to use photo reading.');
   if (!navigator.onLine) throw new AiError('offline', "You're offline. Photo reading needs the internet.");
   const weightsRule = '\nIf the user gives a weight or amount for any item, use that exact amount for it and estimate only the others.';
   const parts = blob
-    ? [{ inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }, { text: PROMPT + (hint ? `\n\nThe user adds this correction or detail — follow it: "${hint.slice(0, 400)}"${weightsRule}` : '') }]
-    : [{ text: `${TEXT_PROMPT}\n\nThe user is eating: "${hint.slice(0, 800)}"` }];
+    ? [{ inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }, { text: PROMPT + (hint ? `\n\nThe user adds this correction or detail — follow it: "${hint.slice(0, 400)}"${weightsRule}` : '') + savedBlock(saved) }]
+    : [{ text: `${TEXT_PROMPT}${savedBlock(saved)}\n\nThe user is eating: "${hint.slice(0, 800)}"` }];
   const body = {
     contents: [{ role: 'user', parts }],
     generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
@@ -148,14 +159,17 @@ export function labelToPrefill(L) {
   };
 }
 
-/** Meal JSON → clean item list. */
-export function mealItems(j) {
+/** Meal JSON → clean item list; items the AI matched to a saved food are linked to it. */
+export function mealItems(j, saved = []) {
   return (j.items || []).map(i => ({
+    foodId: Number.isInteger(+i.saved) && saved[+i.saved - 1] ? saved[+i.saved - 1].id : null,
     name: String(i.name || 'Food').slice(0, 60), grams: n0(i.grams) || 0,
     base: { grams: n0(i.grams) || 0, kcal: n0(i.kcal) ?? 0, protein: n0(i.protein) ?? 0, carbs: n0(i.carbs) ?? 0, fat: n0(i.fat) ?? 0 },
-  })).filter(i => i.base.kcal > 0 || i.grams > 0);
+  })).map(i => (i.foodId ? { ...i, name: S.foods.get(i.foodId).name } : i)).filter(i => i.base.kcal > 0 || i.grams > 0 || i.foodId);
 }
 export function itemNutrients(i) {
+  const food = i.foodId && S.foods.get(i.foodId);
+  if (food) return C.scale(food.per100, i.grams);
   const f = i.base.grams > 0 ? i.grams / i.base.grams : 1;
   const n = C.emptyNutrients();
   for (const k of ['kcal', 'protein', 'carbs', 'fat']) n[k] = i.base[k] * f;
@@ -176,9 +190,10 @@ export function photoRead({ mode = 'any', meal, day = S.day, barcode = null, onL
         <p class="sub">This takes a few seconds.</p><div class="skel"></div><div class="skel" style="height:110px"></div><div class="skel"></div>`,
     });
     let blob, j;
+    const lastSaved = mode === 'label' ? [] : savedFoods();
     try {
       ({ blob } = await compress(f));
-      j = await analyse(blob);
+      j = await analyse(blob, '', lastSaved);
     } catch (e) {
       loading.close();
       if (e.kind === 'nokey') return openAiSetup();
@@ -192,7 +207,7 @@ export function photoRead({ mode = 'any', meal, day = S.day, barcode = null, onL
       const { openFoodEditor } = await import('./food.js');
       return openFoodEditor({ prefill: pre, barcode, meal, day });
     }
-    if (kind === 'meal' && mode !== 'label') return openEstimate({ items: mealItems(j), confidence: j.confidence, note: j.note, blob, meal, day });
+    if (kind === 'meal' && mode !== 'label') return openEstimate({ items: mealItems(j, lastSaved), confidence: j.confidence, note: j.note, blob, meal, day });
     toast(mode === 'label' ? "Couldn't find a nutrition label in that photo. Try a closer, straighter shot." : mode === 'meal' ? "Couldn't recognise food in that photo." : "Couldn't find food or a nutrition label in that photo.");
   };
   if (!aiReady()) return openAiSetup();
@@ -214,6 +229,7 @@ export function openEstimate({ items, confidence, note, blob, meal, day, text = 
           ${thumb ? `<img src="${thumb}" alt="Your meal photo" style="width:88px;height:88px;border-radius:14px;object-fit:cover;flex:none">` : `<div class="icon-btn tint" style="width:56px;height:56px;flex:none">${icon('bowl')}</div>`}
           <div class="grow"><div class="big num" style="font-size:2.2rem" id="et">${fmt(t.kcal.value)}</div><div class="sub">kcal estimated</div>
             <div style="margin-top:6px" id="em"><span class="dots"><span class="dot P">${fmt(t.protein.value)} g</span><span class="dot Cb">${fmt(t.carbs.value)} g</span><span class="dot F">${fmt(t.fat.value)} g</span></span></div></div></div>
+        ${st.items.some(i => i.foodId) ? `<div class="notice good" style="margin-top:var(--s3)">${icon('check')}<div>Items marked <b>label</b> use the exact numbers from your saved labels.</div></div>` : ''}
         <div class="notice" style="margin-top:var(--s3)">${icon('warn')}<div>An AI estimate${confidence ? ` (${esc(confidence)} confidence)` : ''}. ${blob ? 'Portions are guesses — type your real grams in the boxes below.' : 'Check the grams below.'} ${note ? esc(note) : ''}</div></div>
         <div class="card" style="margin-top:var(--s3);padding-block:var(--s1)" id="eitems">${rows()}</div>
         <form class="row-flex" style="margin-top:var(--s3)" data-submit="retry">
@@ -228,7 +244,7 @@ export function openEstimate({ items, confidence, note, blob, meal, day, text = 
     return st.items.length ? st.items.map((i, idx) => {
       const n = itemNutrients(i);
       return `<div class="rowbtn" style="cursor:default"><div class="grow"><div class="name">${esc(i.name)}</div>
-          <div class="meta"><span data-k="${idx}">${fmt(n.kcal)} kcal</span><span class="dots"><span class="dot P">${fmt(n.protein)}</span><span class="dot Cb">${fmt(n.carbs)}</span><span class="dot F">${fmt(n.fat)}</span></span></div></div>
+          <div class="meta">${i.foodId ? `<button class="badge" style="padding:2px 8px;font-size:.72rem" data-a="unlink" data-idx="${idx}" aria-label="Exact values from your saved label. Tap to stop using it">${icon('check')} label</button>` : `<button class="badge" style="padding:2px 8px;font-size:.72rem;background:var(--fill);color:var(--ink)" data-a="link" data-idx="${idx}" aria-label="Use a nutrition label for ${esc(i.name)}">${icon('book')} add label</button>`}<span data-k="${idx}">${fmt(n.kcal)} kcal</span><span class="dots"><span class="dot P">${fmt(n.protein)}</span><span class="dot Cb">${fmt(n.carbs)}</span><span class="dot F">${fmt(n.fat)}</span></span></div></div>
         <input class="input" style="width:80px;text-align:right" inputmode="decimal" aria-label="Grams of ${esc(i.name)}" data-i="g" data-idx="${idx}" value="${Math.round(i.grams)}"><span class="sub">g</span>
         <button class="icon-btn" data-a="rm" data-idx="${idx}" aria-label="Remove ${esc(i.name)}">${icon('close')}</button></div>`;
     }).join('') : '<div class="empty-meal">No items left.</div>';
@@ -241,25 +257,49 @@ export function openEstimate({ items, confidence, note, blob, meal, day, text = 
   sh.inputs.g = el => {
     const i = st.items[+el.dataset.idx]; i.grams = num(el.value) || 0;
     const n = itemNutrients(i);
-    el.closest('.rowbtn').querySelector('.meta').innerHTML = `<span>${fmt(n.kcal)} kcal</span><span class="dots"><span class="dot P">${fmt(n.protein)}</span><span class="dot Cb">${fmt(n.carbs)}</span><span class="dot F">${fmt(n.fat)}</span></span>`;
+    el.closest('.rowbtn').querySelector('[data-k]').textContent = `${fmt(n.kcal)} kcal`;
+    el.closest('.rowbtn').querySelector('.meta .dots').outerHTML = `<span class="dots"><span class="dot P">${fmt(n.protein)}</span><span class="dot Cb">${fmt(n.carbs)}</span><span class="dot F">${fmt(n.fat)}</span></span>`;
     paintTotals();
   };
   sh.inputs.hint = el => { st.hint = el.value; };
   sh.actions.rm = t => { st.items.splice(+t.dataset.idx, 1); sh.refresh(); };
+  sh.actions.unlink = t => { const i = st.items[+t.dataset.idx]; i.foodId = null; sh.refresh(); toast('Using the AI estimate for this item'); };
+  sh.actions.link = t => {
+    const idx = +t.dataset.idx, item = st.items[idx];
+    const attach = f => { item.foodId = f.id; item.name = f.name; sh.refresh(); toast(`Using the label for ${f.name}`); };
+    const ch = openSheet({
+      label: 'Add a label',
+      render: () => `${sheetHead(item.name)}<p class="sub" style="margin-top:-8px">Use exact numbers from a real nutrition label for this item. It's saved, so next time you type it the label is used automatically.</p>
+        <div class="card list"><button class="item" data-a="snap">${icon('camera')}<div><b>Snap its nutrition label</b><div class="sub">Reads the numbers for you to check</div></div></button>
+        <button class="item" data-a="pick">${icon('search')}<div><b>Choose from my saved foods</b><div class="sub">Foods you've scanned, saved or labelled before</div></div></button></div>`,
+    });
+    ch.actions.snap = () => {
+      ch.close();
+      photoRead({ mode: 'label', onLabel: async pre => {
+        const { openFoodEditor } = await import('./food.js');
+        openFoodEditor({ prefill: { ...pre, name: pre.name || item.name }, onSaved: attach });
+      } });
+    };
+    ch.actions.pick = () => { ch.close(); openFoodPicker(item.name, attach); };
+  };
   sh.actions.meal = t => { st.meal = t.dataset.id; sh.refresh(); };
   sh.actions.retry = async () => {
     if (st.busy) return;
     st.busy = true; sh.refresh();
     try {
       if (!blob && !st.hint.trim()) { st.busy = false; sh.refresh(); return; }
-      const j = await analyse(blob, st.hint);
-      if (j.items?.length) { st.items = mealItems(j); confidence = j.confidence; note = j.note; }
+      const saved = savedFoods();
+      const j = await analyse(blob, st.hint, saved);
+      if (j.items?.length) { st.items = mealItems(j, saved); confidence = j.confidence; note = j.note; }
       else toast("Couldn't redo the estimate for that photo.");
     } catch (e) { toast(e.message); }
     st.busy = false; sh.refresh();
   };
   sh.actions.save = async () => {
+    const { logFood } = await import('./food.js');
     for (const i of st.items) {
+      const food = i.foodId && S.foods.get(i.foodId);
+      if (food) { await logFood(food, Math.round(i.grams * 10) / 10, 'base', st.meal, day); continue; }
       const n = itemNutrients(i);
       for (const k of ['kcal', 'protein', 'carbs', 'fat']) n[k] = Math.round(n[k] * 10) / 10;
       await saveEntry({ id: uid(), day, at: Date.now(), meal: st.meal, foodId: null, name: i.name, brand: null, qty: 1, unit: 'quick', unitLabel: `AI estimate · ${Math.round(i.grams)} g`, amount: i.grams, n, quick: true, estimate: true });
@@ -291,8 +331,9 @@ export function openDescribe({ meal, day = S.day } = {}) {
     if (text.length < 2 || st.busy) return;
     st.busy = true; sh.el.querySelector('button.primary').disabled = true; sh.el.querySelector('button.primary').textContent = 'Working it out…';
     try {
-      const j = await analyse(null, text);
-      const items = mealItems(j);
+      const saved = savedFoods();
+      const j = await analyse(null, text, saved);
+      const items = mealItems(j, saved);
       if (!items.length) throw new AiError('empty', "Couldn't work out those foods. Try naming them more specifically.");
       sh.close();
       openEstimate({ items, confidence: j.confidence, note: j.note, blob: null, meal: st.meal, day, text });
@@ -301,6 +342,25 @@ export function openDescribe({ meal, day = S.day } = {}) {
       toast(e.message || 'Something went wrong.');
     }
   };
+}
+
+/** Pick one of the user's saved foods. */
+function openFoodPicker(q0, onPick) {
+  const st = { q: '' };
+  const listHtml = () => {
+    const toks = st.q.toLowerCase().split(/\s+/).filter(Boolean);
+    const all = [...S.foods.values()].filter(f => !f.archived && toks.every(t => `${f.name} ${f.brand || ''}`.toLowerCase().includes(t)))
+      .sort((a, b) => (b.useCount || 0) - (a.useCount || 0)).slice(0, 40);
+    return all.length ? all.map(f => `<button class="rowbtn" data-a="pick" data-id="${esc(f.id)}"><div class="grow"><div class="name">${esc(f.name)}</div><div class="meta">${esc(f.brand || '')} ${fmt(f.per100.kcal)} kcal / 100 ${esc(f.basis)}</div></div>${icon('plus')}</button>`).join('')
+      : '<div class="empty-meal">No saved foods match. Snap the label instead.</div>';
+  };
+  const sh = openSheet({
+    label: 'Choose a saved food',
+    render: () => `${sheetHead('Choose a saved food')}<div class="search">${icon('search')}<input class="input" type="search" placeholder="Search my foods" aria-label="Search my foods" data-i="q" autocomplete="off"></div>
+      <p class="sub">For: ${esc(q0)}</p><div class="card" id="pl" style="padding-block:var(--s1)">${listHtml()}</div>`,
+  });
+  sh.inputs.q = el => { st.q = el.value; sh.el.querySelector('#pl').innerHTML = listHtml(); };
+  sh.actions.pick = t => { const f = S.foods.get(t.dataset.id); if (f) { sh.close(); onPick(f); } };
 }
 
 /** Shown when a photo feature is used before a key is set. */
