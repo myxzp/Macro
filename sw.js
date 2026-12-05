@@ -1,5 +1,5 @@
 // Offline app shell. Bump VERSION whenever any app file changes so phones pick up the update.
-const VERSION = 'macro-v1.3.0';
+const VERSION = 'macro-v1.3.1';
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/core.js', 'js/calc.js', 'js/db.js', 'js/api.js', 'js/food.js', 'js/plan.js', 'js/views.js', 'js/scanner.js', 'js/photos.js', 'js/ai.js',
@@ -7,7 +7,8 @@ const SHELL = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // cache: 'reload' skips the browser's HTTP cache, so an update never installs stale files.
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -31,7 +32,7 @@ self.addEventListener('fetch', e => {
   // App files: serve from cache instantly, refresh the cache in the background.
   e.respondWith(caches.open(VERSION).then(async cache => {
     const hit = await cache.match(e.request, { ignoreSearch: true });
-    const net = fetch(e.request).then(r => { if (r.ok) cache.put(e.request, r.clone()); return r; }).catch(() => null);
+    const net = fetch(e.request, { cache: 'no-cache' }).then(r => { if (r.ok) cache.put(e.request, r.clone()); return r; }).catch(() => null);
     return hit || (await net) || cache.match('index.html');
   }));
 });
