@@ -6,12 +6,15 @@ import {
   meals, mealById, targets, dayEntries, dayWater, latestWeight, today, settings, imperial, dayLabel,
 } from './core.js';
 import { callGemini, aiReady, openAiSetup, savedFoods, AiError, noteSaved } from './ai.js';
+import { pickImage, compress, savePhoto } from './photos.js';
 import { parseWater, parseWeight, parseSavedFoods, mealFromText, dayOffsetFromText } from './localparse.js';
 import { RESTAURANTS } from './restaurant-data.js';
 const norm = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 import { uid } from './db.js';
+import { saveFood } from './core.js';
 
 const MAX_KEEP = 60;
+const toB64 = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
 const history = () => S.kv.chat || [];
 const saveHistory = h => setKV('chat', h.slice(-MAX_KEEP));
 
@@ -44,6 +47,8 @@ Actions:
 - {"type":"water","ml": number,"dayOffset": 0}
 - {"type":"weight","kg": number}
 - {"type":"delete","entryIds":[string]}   (only ids from LOGGED ENTRIES)
+- {"type":"saveFood","name": string,"basis":"100g"|"100ml"|"serving","servingSize": number|null,"kcal": number,"protein": number|null,"carbs": number|null,"fat": number|null,"fibre": number|null,"sugar": number|null,"satFat": number|null,"sodiumMg": number|null,"eatenGrams": number|null,"meal": meal id|null,"dayOffset": 0}
+  (from a photographed nutrition label: copy the numbers EXACTLY as printed, prefer the per-100 g/ml column; "eatenGrams" only if the user said how much they had)
 
 Rules:
 1. When the user says they ate or drank something (any tense, any language), add a "log" action. One item per food. Nutrition numbers are for the amount eaten.
@@ -54,18 +59,21 @@ Rules:
 6. To change something already logged, delete the old entry and log the corrected one.
 7. Never invent foods the user didn't mention. If the message is too unclear to log, ask one short question and return no actions.
 8. Questions (remaining macros, what to eat, progress): answer from the numbers above, briefly, with concrete numbers and food ideas. Don't give medical advice.
+10. If a PHOTO is attached: a plate/food/drink → identify each item, estimate realistic portions from what is visible (plate size, utensils) and log them unless the user says not to; use any amounts or details the user wrote. A nutrition label → return "saveFood" (it becomes a saved food with exact values) and say what you read; never guess unreadable numbers (use null). Neither → say what you see and ask what to do.
 9. Keep "reply" short: 1–3 sentences. After logging, confirm what you added and how many kcal/protein are left today. Reply in the user's language (Arabic or English).`;
 
-async function ask(text) {
+async function ask(text, blob = null) {
   const saved = savedFoods();
-  const hist = history().slice(-12).map(m => `${m.role === 'user' ? 'User' : 'Macro'}: ${m.text}`).join('\n');
+  const hist = history().slice(-12).map(m => `${m.role === 'user' ? 'User' : 'Macro'}: ${m.img ? '[sent a photo] ' : ''}${m.text}`).join('\n');
   const prompt = `${RULES}\n\n${context(saved)}\n\nRECENT CONVERSATION:\n${hist || '(none)'}\n\nUser: ${text}`;
   const t = norm(text), tc = t.replace(/\s/g, '');
   const restaurantish = /restaurant|مطعم/i.test(text) || RESTAURANTS.some(r => {
     const n = norm(r.name).replace(/\s/g, '');
     return (n.length >= 3 && tc.includes(n)) || (r.ar && t.includes(norm(r.ar)));
   });
-  const { json } = await callGemini([{ text: prompt }], { search: restaurantish, effort: 'fast' });
+  const parts = [{ text: prompt + (blob ? '\n(The user attached the photo above.)' : '') }];
+  if (blob) parts.unshift({ inline_data: { mime_type: 'image/jpeg', data: await toB64(blob) } });
+  const { json } = await callGemini(parts, blob ? { effort: 'balanced', prefer: 'flash' } : { search: restaurantish, effort: 'fast' });
   return { json, saved };
 }
 
@@ -94,7 +102,7 @@ function understandLocally(text) {
 const n0 = v => { const x = typeof v === 'string' ? parseFloat(v) : v; return Number.isFinite(x) && x >= 0 ? x : 0; };
 
 /** Carry out the AI's actions. Returns a summary card + an undo function. */
-async function apply(actions, saved) {
+async function apply(actions, saved, blob = null) {
   const undo = [], lines = [];
   const { logFood } = await import('./food.js');
   for (const a of Array.isArray(actions) ? actions : []) {
@@ -124,6 +132,26 @@ async function apply(actions, saved) {
         undo.push(() => removeEntry(e.id));
         lines.push(`${icon('plus')} <b>${esc(e.name)}</b>${grams ? ` · ${Math.round(grams)} g` : ''} → ${esc(mealById(meal).name)}${off ? ` (${esc(dayLabel(day))})` : ''} <span class="sub">${fmt(e.n.kcal)} kcal${food ? ' · from your label' : ''}</span>`);
       }
+    } else if (a.type === 'saveFood' && n0(a.kcal) > 0) {
+      const raw = C.emptyNutrients();
+      const v = k => (a[k] === null || a[k] === undefined || !Number.isFinite(+a[k]) ? null : Math.max(0, +a[k]));
+      raw.kcal = v('kcal'); raw.protein = v('protein'); raw.carbs = v('carbs'); raw.fat = v('fat');
+      raw.fibre = v('fibre'); raw.sugar = v('sugar'); raw.satFat = v('satFat'); raw.sodium = v('sodiumMg');
+      const basis = a.basis === '100ml' ? 'ml' : 'g';
+      const ss = n0(a.servingSize);
+      if (a.basis === 'serving' && !ss) { lines.push(`${icon('warn')} Couldn't save <b>${esc(a.name || 'the label')}</b>: the serving size wasn't readable.`); continue; }
+      const per100 = C.cleanNutrients(a.basis === 'serving' ? C.perServingToPer100(raw, ss) : raw);
+      const f = await saveFood({ id: uid(), name: String(a.name || 'Food from label').slice(0, 80), brand: null, barcode: null, source: 'custom', basis, per100, derived: [],
+        servings: ss ? [{ label: `1 serving (${fmt(ss)} ${basis})`, amount: ss }] : [], packageAmount: null, quality: C.isIncomplete(per100) ? 'incomplete' : 'complete',
+        fav: false, archived: false, useCount: 0, lastUsed: 0, createdAt: Date.now() });
+      undo.push(async () => { f.archived = true; await saveFood(f); });
+      lines.push(`${icon('book')} Saved <b>${esc(f.name)}</b> to your foods <span class="sub">${fmt(per100.kcal)} kcal / 100 ${basis}</span>`);
+      if (n0(a.eatenGrams) > 0) {
+        const meal = meals().some(m => m.id === a.meal) ? a.meal : C.mealForTime(meals()).id;
+        const e = await logFood(f, Math.round(n0(a.eatenGrams)), 'base', meal, day);
+        undo.push(() => removeEntry(e.id));
+        lines.push(`${icon('plus')} <b>${esc(e.name)}</b> · ${fmt(n0(a.eatenGrams))} ${basis} → ${esc(mealById(meal).name)} <span class="sub">${fmt(e.n.kcal)} kcal</span>`);
+      }
     } else if (a.type === 'water' && n0(a.ml) > 0 && n0(a.ml) <= 5000) {
       const w = { id: uid(), day, at: Date.now(), ml: Math.round(n0(a.ml)) };
       await saveIn('water', S.water, w);
@@ -145,6 +173,16 @@ async function apply(actions, saved) {
       }
     }
   }
+  // a logged meal photo also goes into the photo diary
+  const logged = (Array.isArray(actions) ? actions : []).find(a => a.type === 'log');
+  if (blob && logged) {
+    try {
+      const day = C.addDays(today(), Math.max(-7, Math.min(0, Math.round(+logged.dayOffset || 0))));
+      const meal = meals().some(m => m.id === logged.meal) ? logged.meal : C.mealForTime(meals()).id;
+      const p = await savePhoto(new File([blob], 'meal.jpg', { type: 'image/jpeg' }), { kind: 'meal', day, meal });
+      undo.push(async () => { const { deletePhoto } = await import('./photos.js'); await deletePhoto(p.id); });
+    } catch { /* photo is optional */ }
+  }
   if (lines.length) render();
   return { lines, undo };
 }
@@ -163,7 +201,7 @@ export function openChat() {
   const st = { busy: false };
   const undos = new Map(); // message id → undo fns (this session only)
   const bubble = m => {
-    if (m.role === 'user') return `<div class="msg me">${esc(m.text)}</div>`;
+    if (m.role === 'user') return `<div class="msg me">${m.img ? `<img class="msg-img" src="${m.img}" alt="Your photo">` : ''}${m.text ? esc(m.text) : ''}</div>`;
     return `<div class="msg ai">${esc(m.text)}${m.local ? '<span class="sub" style="display:block;font-size:.72rem;margin-top:4px">Done on your phone · no AI used</span>' : ''}${m.card ? `<div class="msg-card">${m.card}${undos.has(m.id) ? `<button class="btn small ghost" data-a="undo" data-id="${esc(m.id)}">Undo</button>` : m.undone ? '<span class="sub">Undone</span>' : ''}</div>` : ''}</div>`;
   };
   const sh = openSheet({
@@ -172,11 +210,13 @@ export function openChat() {
       const h = history();
       return `<div class="sheet-head"><h2>Ask Macro</h2>${h.length ? `<button class="btn small ghost" data-a="clear">Clear</button>` : ''}<button class="icon-btn" data-a="close" aria-label="Close">${icon('close')}</button></div>
         <div class="chat-log" id="log" aria-live="polite">
-          ${h.length ? h.map(bubble).join('') : `<div class="msg ai">Hi! Tell me what you ate or drank — like “200 g chicken and a cup of rice for lunch” — and I'll add it. You can also ask how much you have left, or for meal ideas.</div>
+          ${h.length ? h.map(bubble).join('') : `<div class="msg ai">Hi! Tell me what you ate or drank — like “200 g chicken and a cup of rice for lunch” — or tap the camera to send a photo of your plate or a nutrition label, and I'll add it. You can also ask how much you have left, or for meal ideas.</div>
             <div class="chips" style="flex-wrap:wrap;margin-top:var(--s2)">${SUGGEST.map(s => `<button class="chip" data-a="sug">${esc(s)}</button>`).join('')}</div>`}
           ${st.busy ? '<div class="msg ai typing" aria-label="Macro is typing"><i></i><i></i><i></i></div>' : ''}
         </div>
+        ${st.blob ? `<div class="chat-attach"><img src="${st.preview}" alt="Photo to send"><span class="sub">Photo attached — add a note (optional) and send</span><button type="button" class="icon-btn" data-a="unattach" aria-label="Remove photo">${icon('close')}</button></div>` : ''}
         <form class="chat-bar" data-submit="send">
+          <button type="button" class="icon-btn" data-a="photo" aria-label="Add a photo of food or a nutrition label">${icon('camera')}</button>
           <textarea class="input" id="ct" rows="1" placeholder="Message Macro…" aria-label="Message" enterkeyhint="send"></textarea>
           ${'webkitSpeechRecognition' in window || 'SpeechRecognition' in window ? `<button type="button" class="icon-btn" data-a="mic" aria-label="Speak">${micIcon}</button>` : ''}
           <button class="icon-btn tint" aria-label="Send" ${st.busy ? 'disabled' : ''}>${icon('right')}</button>
@@ -190,14 +230,16 @@ export function openChat() {
   sh.el.addEventListener('keydown', e => { if (e.target.id === 'ct' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sh.actions.send(); } });
   async function send(text) {
     text = text.trim();
-    if (!text || st.busy) return;
+    const blob = st.blob, img = st.thumb;
+    if ((!text && !blob) || st.busy) return;
+    st.blob = null; st.thumb = null; if (st.preview) URL.revokeObjectURL(st.preview); st.preview = null;
     const h = history();
-    h.push({ id: uid(), role: 'user', text, at: Date.now() });
+    h.push({ id: uid(), role: 'user', text, img, at: Date.now() });
     await saveHistory(h);
     st.busy = true; refresh();
     let msg;
     try {
-      const local = understandLocally(text);
+      const local = blob ? null : understandLocally(text);
       if (local) {
         const { lines, undo } = await apply(local.actions, []);
         if (lines.length) {
@@ -208,8 +250,8 @@ export function openChat() {
           st.busy = false; refresh(); return;
         }
       }
-      const { json, saved } = await ask(text);
-      const { lines, undo } = await apply(json.actions, saved);
+      const { json, saved } = await ask(text || (blob ? 'Here is a photo.' : ''), blob);
+      const { lines, undo } = await apply(json.actions, saved, blob);
       msg = { id: uid(), role: 'ai', text: String(json.reply || (lines.length ? 'Done.' : "Sorry, I didn't get that.")).slice(0, 800), card: lines.length ? lines.join('<br>') : '', at: Date.now() };
       if (undo.length) undos.set(msg.id, undo);
     } catch (e) {
@@ -221,6 +263,16 @@ export function openChat() {
   }
   sh.actions.send = () => { const t = sh.el.querySelector('#ct'); const v = t.value; t.value = ''; send(v); };
   sh.actions.sug = t => send(t.textContent);
+  sh.actions.photo = () => pickImage(false, async file => {
+    try {
+      const { blob, thumb } = await compress(file);
+      st.blob = blob;
+      st.preview = URL.createObjectURL(thumb);
+      st.thumb = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(thumb); }); // small copy kept in the chat history
+      refresh(); sh.el.querySelector('#ct').focus();
+    } catch (e) { toast(e.message || 'That photo could not be used.'); }
+  });
+  sh.actions.unattach = () => { st.blob = null; st.thumb = null; if (st.preview) URL.revokeObjectURL(st.preview); st.preview = null; refresh(); };
   sh.actions.clear = async () => { await setKV('chat', []); undos.clear(); refresh(); };
   sh.actions.undo = async t => {
     const fns = undos.get(t.dataset.id); if (!fns) return;
