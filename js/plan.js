@@ -8,6 +8,15 @@ import { macroLegend } from './food.js';
 import { uid } from './db.js';
 
 const goalVerb = { cut: 'Cutting', maintain: 'Maintaining', leanBulk: 'Lean bulking', bulk: 'Bulking', recomp: 'Recomposition' };
+/** Weekly change actually implied by the targets in use (manual/check-in adjustments included). */
+export function effectiveResult(result, inputs, override) {
+  if (!override?.kcal) return result;
+  const weeklyKg = +(((override.kcal - result.tdee) * 7) / C.PLAN_CONST.kcalPerKg).toFixed(2);
+  let targetDate = null;
+  const tgt = inputs.targetKg;
+  if (tgt && Math.abs(weeklyKg) >= 0.02 && Math.sign(tgt - inputs.weightKg) === Math.sign(weeklyKg)) targetDate = C.addDays(today(), Math.round(((tgt - inputs.weightKg) / weeklyKg) * 7));
+  return { ...result, weeklyKg, targetDate };
+}
 export const weeklyText = kg => (Math.abs(kg) < 0.02 ? 'steady weight' : `${kg > 0 ? '+' : '−'}${imperial() ? fmt(Math.abs(kg) / C.KG_PER_LB, 2) + ' lb' : fmt(Math.abs(kg), 2) + ' kg'}/week`);
 
 function defaultsFromState() {
@@ -46,7 +55,8 @@ function projection(result, inputs) {
     <text x="${x(weeks)}" y="${H - 4}" text-anchor="end" style="font-size:10px;fill:var(--sub)">${weeks} wk · ${fmt(pts[weeks], 1)} ${wUnit()}</text></svg>`;
 }
 
-export function planBody(result, inputs, override = null) {
+export function planBody(result0, inputs, override = null) {
+  const result = effectiveResult(result0, inputs, override);
   const t = { kcal: override?.kcal ?? result.kcal, protein: override?.protein ?? result.protein, carbs: override?.carbs ?? result.carbs, fat: override?.fat ?? result.fat };
   const lm = result.usedLeanMass;
   const delta = Math.round(t.kcal - result.tdee);
@@ -244,7 +254,7 @@ export function openMyPlan() {
 export async function runCheckIn() {
   const p = activePlan(); if (!p) return;
   let ci = S.kv.checkin?.planId === p.id ? { ...S.kv.checkin } : { planId: p.id };
-  const res = C.evaluateCheckIn(S.weights, { weeklyKg: p.result.weeklyKg, startDay: p.startDay, inputWeightKg: p.inputs.weightKg }, today());
+  const res = C.evaluateCheckIn(S.weights, { weeklyKg: effectiveResult(p.result, p.inputs, p.override).weeklyKg, startDay: p.startDay, inputWeightKg: p.inputs.weightKg }, today());
   ci.recalc = res.recalc;
   if (!ci.lastDay || C.daysBetween(ci.lastDay, today()) >= 7) {
     if (res.status !== 'insufficientData') { ci.lastDay = today(); ci.res = res; ci.decision = res.deltaKcal ? 'pending' : 'none'; }

@@ -4,7 +4,7 @@ import * as DB from './db.js';
 
 export const S = {
   foods: new Map(), entries: [], water: [], weights: [], templates: [], plans: [], photos: [], kv: {},
-  tab: 'today', day: C.dayKey(), range: 7,
+  tab: 'today', day: C.dayKey(), range: 7, flash: new Set(), anim: 'fade',
 };
 
 const DEFAULT_MEALS = [
@@ -55,6 +55,7 @@ export async function saveEntry(e) {
   e.updatedAt = Date.now();
   const i = S.entries.findIndex(x => x.id === e.id);
   if (i >= 0) S.entries[i] = e; else S.entries.push(e);
+  S.flash.add(e.id);
   await DB.put('entries', e);
 }
 export async function removeEntry(id) { S.entries = S.entries.filter(e => e.id !== id); await DB.del('entries', id); }
@@ -141,6 +142,27 @@ export function openSheet({ label, full = false, cls = '', render: r, mount, onC
   sh.el.addEventListener('change', e => { const f = sh.inputs[e.target.dataset.c]; if (f) f(e.target, e); });
   sh.el.addEventListener('submit', e => { e.preventDefault(); const f = sh.actions[e.target.dataset.submit]; if (f) f(e.target, e); });
   wrap.querySelector('.backdrop').addEventListener('click', () => sh.close());
+  if (!full) { // swipe the sheet down to close it
+    const el = sh.el, bd = wrap.querySelector('.backdrop');
+    let y0 = null, dy = 0, drag = false, t0 = 0;
+    el.addEventListener('touchstart', e => {
+      if (el.scrollTop > 0 || e.touches.length > 1 || e.target.closest('input,textarea,select,.thumbs,.chips')) { y0 = null; return; }
+      y0 = e.touches[0].clientY; dy = 0; drag = false; t0 = performance.now();
+    }, { passive: true });
+    el.addEventListener('touchmove', e => {
+      if (y0 === null) return;
+      dy = e.touches[0].clientY - y0;
+      if (!drag && dy > 8 && el.scrollTop <= 0) { drag = true; el.classList.add('dragging'); }
+      if (drag) { e.preventDefault(); const d = Math.max(0, dy); el.style.transform = `translateY(${d}px)`; bd.style.opacity = String(Math.max(0, 1 - d / 400)); }
+    }, { passive: false });
+    el.addEventListener('touchend', () => {
+      if (!drag) { y0 = null; return; }
+      el.classList.remove('dragging'); el.style.transform = ''; bd.style.opacity = '';
+      const fast = dy / Math.max(1, performance.now() - t0) > 0.6;
+      if (dy > 120 || (fast && dy > 40)) sh.close();
+      y0 = null; drag = false;
+    });
+  }
   document.body.appendChild(wrap);
   stack.push(sh);
   sh.refresh();

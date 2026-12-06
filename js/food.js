@@ -505,6 +505,7 @@ export function openFoodEditor(opts = {}) {
     if (onSaved) onSaved(out);
     else openFoodSheet(out, { meal, day, onDone });
   };
+  return sh;
 }
 
 // ------------------------------------------------------------------ recipes
@@ -632,7 +633,8 @@ export function openScanner({ meal, day = S.day } = {}) {
   });
   const hint = t => { sh.el.querySelector('#hint').textContent = t; };
   async function handle(code) {
-    if (busy) return;
+    // Ignore codes while a result, editor or error sheet is open on top of the camera.
+    if (busy || document.querySelectorAll('.sheet-wrap').length > 1) return;
     busy = true; beep(); hint(`Found ${code}. Looking it up…`);
     const loading = openSheet({ label: 'Looking up', render: () => `<div class="sheet-head"><h2>Looking up…</h2></div><p class="sub">${esc(code)}</p><div class="skel"></div><div class="skel" style="height:120px"></div><div class="skel"></div>` });
     let res;

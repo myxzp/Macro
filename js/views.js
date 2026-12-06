@@ -13,7 +13,7 @@ import {
   openAddSheet, openFoodSheet, openQuickAdd, servingText, saveTemplate, copyEntries, searchPanel, openScanner,
   openRecipeEditor,
 } from './food.js';
-import { openPlanWizard, openMyPlan, checkInCards, checkInActions, runCheckIn, weeklyText } from './plan.js';
+import { openPlanWizard, openMyPlan, checkInCards, checkInActions, runCheckIn, weeklyText, effectiveResult } from './plan.js';
 import { uid } from './db.js';
 
 export const ACT = {};          // actions for the main view
@@ -59,7 +59,7 @@ export function renderToday() {
         <button class="icon-btn" data-a="mealmenu" data-id="${esc(m.id)}" aria-label="${esc(m.name)} options">${icon('more')}</button>
         <button class="icon-btn tint addbtn" data-a="add" data-id="${esc(m.id)}" aria-label="Add food to ${esc(m.name)}">${icon('plus')}</button></div>
       ${thumbStrip(d, m.id)}
-      ${list.length ? list.map(e => { const img = e.foodId && foodImage(S.foods.get(e.foodId)); return `<button class="rowbtn" data-a="entry" data-id="${esc(e.id)}" aria-label="${esc(e.name)}, ${fmt(e.n.kcal)} kilocalories">
+      ${list.length ? list.map(e => { const img = e.foodId && foodImage(S.foods.get(e.foodId)); return `<button class="rowbtn${S.flash.has(e.id) ? ' flash' : ''}" data-a="entry" data-id="${esc(e.id)}" aria-label="${esc(e.name)}, ${fmt(e.n.kcal)} kilocalories">
           ${img ? `<img class="fimg" src="${esc(img)}" alt="" loading="lazy">` : ''}<div class="grow"><div class="name">${esc(e.name)}</div><div class="meta"><span>${esc(servingText(e))}</span>${macroDots(e.n)}</div></div>
           <span class="kcal">${fmt(e.n.kcal)}</span></button>`; }).join('') : `<div class="empty-meal">Nothing logged yet</div>`}
     </section>`;
@@ -81,14 +81,14 @@ export function renderToday() {
     <section class="card hero" aria-label="Calories">
       <div class="ring ${over ? 'over' : ''}" role="img" aria-label="${t ? `${fmt(Math.abs(remaining))} kilocalories ${over ? 'over' : 'left'} of ${fmt(t.kcal)}` : `${fmt(eaten.kcal)} kilocalories eaten`}">
         <svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="${R}"/><circle class="bar" id="ringbar" cx="60" cy="60" r="${R}" stroke-dasharray="${CIRC}" style="stroke-dashoffset:${CIRC * (1 - (prevUI.ring ?? 0))}" data-off="${CIRC * (1 - frac)}"/></svg>
-        <div class="center"><div class="big">${fmt(t ? Math.abs(remaining) : eaten.kcal)}</div><div class="sub">${t ? (over ? 'kcal over' : 'kcal left') : 'kcal eaten'}</div></div>
+        <div class="center"><div class="big" id="bigk" data-to="${Math.round(t ? Math.abs(remaining) : eaten.kcal)}">${fmt(prevUI.big ?? (t ? Math.abs(remaining) : eaten.kcal))}</div><div class="sub">${t ? (over ? 'kcal over' : 'kcal left') : 'kcal eaten'}</div></div>
       </div>
       <div class="sub num" style="font-size:.95rem">${t ? `${fmt(eaten.kcal)} eaten · ${fmt(t.kcal)} goal` : '<button class="btn small" data-a="plan">Set my calorie goal</button>'}</div>
       <div class="macros">${bar('protein', 'Protein', 'P', 'bgP')}${bar('carbs', 'Carbs', 'Cb', 'bgC')}${bar('fat', 'Fat', 'F', 'bgF')}</div>
     </section>
     ${checkInCards()}
     ${!t ? `<section class="card row-flex">${icon('target')}<div class="grow"><h3>Create your plan</h3><div class="sub">Calories and macros built for your body and goal.</div></div><button class="btn small primary" style="width:auto" data-a="plan">Start</button></section>`
-      : `<button class="card row-flex" style="width:100%;text-align:left" data-a="myplan">${icon('target')}<div class="grow"><h3>My plan</h3><div class="sub">${esc(C.GOALS[activePlan().inputs.goal].label)} · ${esc(weeklyText(activePlan().result.weeklyKg))}</div></div>${icon('right', 'sub')}</button>`}
+      : `<button class="card row-flex" style="width:100%;text-align:left" data-a="myplan">${icon('target')}<div class="grow"><h3>My plan</h3><div class="sub">${esc(C.GOALS[activePlan().inputs.goal].label)} · ${esc(weeklyText(effectiveResult(activePlan().result, activePlan().inputs, activePlan().override).weeklyKg))}</div></div>${icon('right', 'sub')}</button>`}
     ${!es.length && dayEntries(yday).length ? `<button class="btn" style="width:100%" data-a="copyyday">${icon('copy')} Copy everything from ${esc(dayLabel(yday).toLowerCase())}</button>` : ''}
     ${mealCards}${orphanCard}
     <section class="card" aria-label="Water">
@@ -101,6 +101,18 @@ export function renderToday() {
 }
 
 export function afterToday() {
+  // count the big number up/down to its new value
+  const bk = document.getElementById('bigk');
+  if (bk) {
+    const to = +bk.dataset.to, from = prevUI.big ?? to;
+    prevUI.big = to;
+    if (from !== to && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const t0 = performance.now(), dur = 600;
+      const step = now => { const k = Math.min(1, (now - t0) / dur), e = 1 - (1 - k) ** 3; bk.textContent = fmt(Math.round(from + (to - from) * e)); if (k < 1 && bk.isConnected) requestAnimationFrame(step); };
+      requestAnimationFrame(step);
+    } else bk.textContent = fmt(to);
+  }
+  S.flash.clear();
   const ring = document.getElementById('ringbar');
   const t = targets(), es = dayEntries(S.day);
   const eaten = C.sumValue(es.map(e => e.n), 'kcal');
@@ -113,8 +125,8 @@ export function afterToday() {
 }
 
 Object.assign(ACT, {
-  prevday: () => { S.day = C.addDays(S.day, -1); render(); },
-  nextday: () => { if (S.day < today()) { S.day = C.addDays(S.day, 1); render(); } },
+  prevday: () => { S.day = C.addDays(S.day, -1); S.anim = 'left'; render(); },
+  nextday: () => { if (S.day < today()) { S.day = C.addDays(S.day, 1); S.anim = 'right'; render(); } },
   add: t => openAddSheet(t.dataset.id, S.day),
   entry: t => {
     const e = S.entries.find(x => x.id === t.dataset.id); if (!e) return;
@@ -404,6 +416,8 @@ export function renderSettings() {
     <div class="section-label">Photo reading (AI)</div>
     <section class="card stack">
       <label class="field"><span>Google AI key (free)</span><input class="input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key" value="${esc(st.aiKey || '')}" data-c="aikey"></label>
+      <button class="btn small" data-a="aitest">${icon('check')} Test connection</button>
+      <div id="aitestout"></div>
       <p class="sub">Lets Macro read nutrition labels and estimate meals from photos. Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (Create API key → copy → paste here). Photos you read are sent to Google; on the free tier Google may use them to improve its products. The key stays on this phone.</p>
     </section>
 
@@ -419,12 +433,20 @@ export function renderSettings() {
     ${standalone ? '' : `<div class="notice">${icon('warn')}<div><b>Add Macro to your Home Screen.</b> In Safari tap Share → “Add to Home Screen”, then always open it from the icon. The Home Screen app keeps its own data, separate from this Safari tab.</div></div>`}
 
     <div class="section-label">About</div>
-    <section class="card"><p class="sub" style="margin:0">Macro · version 1.5.2. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
+    <section class="card"><p class="sub" style="margin:0">Macro · version 1.7. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
     </div>`;
 }
 
 Object.assign(ACT, {
   myplan2: () => openMyPlan(),
+  aitest: async t => {
+    const box = document.getElementById('aitestout');
+    t.disabled = true; box.innerHTML = '<div class="skel"></div>';
+    const { diagnose } = await import('./ai.js');
+    const rows = await diagnose();
+    box.innerHTML = `<div class="card" style="padding:var(--s3);background:var(--fill);box-shadow:none">${rows.map(([k, v, ok]) => `<div style="display:flex;gap:8px;padding:4px 0"><span style="color:${ok ? 'var(--accent)' : 'var(--danger)'}">${ok ? '✓' : '✕'}</span><div><b>${esc(k)}</b><div class="sub" style="word-break:break-word">${esc(v)}</div></div></div>`).join('')}</div>`;
+    t.disabled = false;
+  },
   units: async t => { await setKV('settings', { ...settings(), units: t.dataset.v }); render(); },
   addmeal: async () => { await setKV('meals', [...meals(), { id: uid(), name: 'New meal', start: 15 * 60 }]); render(); },
   delmeal: async t => {
@@ -456,7 +478,7 @@ export const CHANGE = {
     const [h, m] = (el.value || '00:00').split(':').map(Number);
     await setKV('meals', meals().map(x => (x.id === el.dataset.id ? { ...x, start: h * 60 + m } : x)));
   },
-  aikey: async el => { await setKV('settings', { ...settings(), aiKey: el.value.trim() }); toast(el.value.trim() ? 'Photo reading is ready' : 'AI key removed'); },
+  aikey: async el => { await setKV('settings', { ...settings(), aiKey: el.value.replace(/\s+/g, '') }); await setKV('aiModels', null); toast(el.value.trim() ? 'Photo reading is ready' : 'AI key removed'); },
   usdakey: async el => { await setKV('settings', { ...settings(), usdaKey: el.value.trim() }); toast(el.value.trim() ? 'USDA key saved' : 'USDA key removed'); },
   restore: async el => {
     const file = el.files?.[0]; if (!file) return;

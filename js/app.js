@@ -20,6 +20,13 @@ function draw() {
   const keepFocus = document.activeElement?.dataset?.i === 'q' && S.tab === 'search';
   if (keepFocus) { viewHost.panelPaint?.(); return; } // never rebuild the search box while typing
   app.innerHTML = r();
+  if (S.anim) {
+    app.classList.remove('v-fade', 'v-left', 'v-right');
+    void app.offsetWidth; // restart the animation
+    app.classList.add('v-' + S.anim);
+    const a = S.anim; S.anim = null;
+    clearTimeout(draw.t); draw.t = setTimeout(() => app.classList.remove('v-' + a), 700);
+  }
   after?.();
   document.querySelectorAll('.tab').forEach(b => {
     if (b.dataset.tab === S.tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
@@ -30,6 +37,7 @@ setRenderer(draw);
 function go(tab) {
   if (tab === 'scan') return openScanner({});
   if (S.tab === tab) { if (tab === 'today') S.day = today(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+  S.anim = S.tab === tab ? null : 'fade';
   S.tab = tab;
   draw();
 }

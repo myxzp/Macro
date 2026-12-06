@@ -117,7 +117,7 @@ a { color: var(--accent); }
 /* Water */
 .glasses { display: flex; gap: 6px; flex-wrap: wrap; }
 .glass { width: 30px; height: 40px; border-radius: 4px 4px 9px 9px; border: 2px solid var(--p); position: relative; overflow: hidden; }
-.glass.full::after { content: ""; position: absolute; inset: 35% 0 0; background: var(--p); opacity: .75; }
+
 
 /* Tab bar */
 .tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: var(--mat); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
@@ -238,3 +238,29 @@ details.why p { margin: var(--s2) 0; color: var(--sub); font-size: .92rem; }
 .viewer-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 40px 20px calc(env(safe-area-inset-bottom) + 20px); background: linear-gradient(transparent, rgba(0,0,0,.75)); }
 
 .rest-mark { width: 40px; height: 40px; border-radius: 12px; flex: none; display: grid; place-items: center; font-family: var(--round); font-weight: 800; font-size: 1.1rem; background: var(--accent-soft); color: var(--accent); }
+
+/* ---------- Motion (transform/opacity only for 60 fps; all off under reduced motion) ---------- */
+:root { --ease: cubic-bezier(.22,1,.36,1); }
+@keyframes vIn { from { opacity: 0; transform: translateY(12px); } }
+@keyframes vL { from { opacity: 0; transform: translateX(-28px); } }
+@keyframes vR { from { opacity: 0; transform: translateX(28px); } }
+.v-fade > :not(.stack), .v-fade > .stack > * { animation: vIn .42s var(--ease) both; }
+.v-left > :not(.top), .v-left .stack > * { animation: vL .38s var(--ease) both; }
+.v-right > :not(.top), .v-right .stack > * { animation: vR .38s var(--ease) both; }
+.v-fade > .stack > :nth-child(2), .v-left .stack > :nth-child(2), .v-right .stack > :nth-child(2) { animation-delay: .04s; }
+.v-fade > .stack > :nth-child(3), .v-left .stack > :nth-child(3), .v-right .stack > :nth-child(3) { animation-delay: .08s; }
+.v-fade > .stack > :nth-child(4), .v-left .stack > :nth-child(4), .v-right .stack > :nth-child(4) { animation-delay: .12s; }
+.v-fade > .stack > :nth-child(5), .v-left .stack > :nth-child(5), .v-right .stack > :nth-child(5) { animation-delay: .16s; }
+.v-fade > .stack > :nth-child(n+6), .v-left .stack > :nth-child(n+6), .v-right .stack > :nth-child(n+6) { animation-delay: .2s; }
+@keyframes flash { 0% { background: var(--accent-soft); transform: translateX(-6px); opacity: .4; } 25% { opacity: 1; transform: none; } 100% { background: transparent; } }
+.rowbtn.flash { animation: flash 1.4s var(--ease); border-radius: 10px; }
+@keyframes pop { 0% { transform: scale(.8); } 60% { transform: scale(1.12); } 100% { transform: scale(1); } }
+.tab[aria-current=page] svg { animation: pop .38s var(--ease); }
+.chip, .opt, .glass, .tab, .thumb, .badge { transition: transform .22s var(--spring), background-color .2s, color .2s, border-color .2s; }
+.chip:active, .opt:active, .glass:active, .tab:active, .thumb:active { transform: scale(.94); }
+.glass::after { content: ""; position: absolute; inset: 35% 0 0; background: var(--p); opacity: .75; transform: scaleY(0); transform-origin: bottom; transition: transform .45s var(--spring); }
+.glass.full::after { transform: scaleY(1); }
+.sheet.dragging { transition: none; }
+.results > *, #rl, #pl { animation: vIn .25s var(--ease) both; }
+.big, .num { transition: color .2s; }
+.notice, .toast { will-change: transform; }
