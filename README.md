@@ -27,9 +27,6 @@ Everything except photo reading and online lookups works offline. Not possible i
 7. Allow camera access the first time you scan.
 8. (Optional) Get a free USDA key at https://fdc.nal.usda.gov/api-key-signup and paste it in **Settings → Food databases**. This adds generic foods such as "banana" and "chicken breast" to search.
 
-### Updating later
-To update, upload the changed files to the repo again, replacing the old ones. Raise `VERSION` in `sw.js` by one, for example `macro-v1.0.1`, or phones will keep the old cached version. Close the app fully and reopen it twice to pick up the update.
-
 ## Your data
 Everything is stored on your phone (IndexedDB) and nothing is sent anywhere except barcode and search lookups to Open Food Facts and USDA. iOS keeps Home Screen web app data, but deleting the app from the Home Screen deletes its data. Back up from Settings from time to time.
 
