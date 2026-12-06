@@ -2,6 +2,8 @@
 import * as C from './calc.js';
 import * as DB from './db.js';
 
+export const APP_VERSION = '1.11.2';
+
 export const S = {
   foods: new Map(), entries: [], water: [], weights: [], templates: [], plans: [], photos: [], kv: {},
   tab: 'today', day: C.dayKey(), range: 7, flash: new Set(), anim: 'fade',
@@ -54,11 +56,22 @@ export async function saveFood(f) { f.updatedAt = Date.now(); S.foods.set(f.id, 
 export async function saveEntry(e) {
   e.updatedAt = Date.now();
   const i = S.entries.findIndex(x => x.id === e.id);
+  if (i < 0 && !e.createdAt) e.createdAt = Date.now();
   if (i >= 0) S.entries[i] = e; else S.entries.push(e);
+  if (S.kv.trash?.some(t => t.entry.id === e.id)) setKV('trash', S.kv.trash.filter(t => t.entry.id !== e.id)); // restored
   S.flash.add(e.id);
   await DB.put('entries', e);
 }
-export async function removeEntry(id) { S.entries = S.entries.filter(e => e.id !== id); await DB.del('entries', id); }
+/** Delete a log entry. By default it goes to "Recently deleted" (Settings) for 30 days, so it can be restored. */
+export async function removeEntry(id, { trash = true } = {}) {
+  const e = S.entries.find(x => x.id === id);
+  S.entries = S.entries.filter(x => x.id !== id);
+  await DB.del('entries', id);
+  if (trash && e) {
+    const keep = (S.kv.trash || []).filter(t => Date.now() - t.at < 30 * 864e5 && t.entry.id !== id).slice(-99);
+    await setKV('trash', [...keep, { at: Date.now(), entry: e }]);
+  }
+}
 export async function saveIn(store, arr, obj) {
   const i = arr.findIndex(x => x.id === obj.id);
   if (i >= 0) arr[i] = obj; else arr.push(obj);

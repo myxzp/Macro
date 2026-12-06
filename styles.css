@@ -291,3 +291,5 @@ details.why p { margin: var(--s2) 0; color: var(--sub); font-size: .92rem; }
 .chat-attach { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) 0; border-top: 1px solid var(--line); animation: msgIn .25s var(--ease) both; }
 .chat-attach img { width: 52px; height: 52px; border-radius: 10px; object-fit: cover; }
 .chat-attach .sub { flex: 1; }
+.msg-card > .sub:last-child { display: block; text-align: right; margin-top: 4px; }
+.msg-card .row-flex .btn { margin-left: 0; padding: 0 18px; min-height: 40px; }

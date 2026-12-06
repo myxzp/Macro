@@ -1,7 +1,7 @@
 // Offline app shell. Bump VERSION whenever any app file changes so phones pick up the update.
-const VERSION = 'macro-v1.10.0';
+const VERSION = 'macro-v1.11.2';
 const SHELL = [
-  './', 'index.html', 'styles.css', 'manifest.webmanifest',
+  './', 'index.html', 'CHANGELOG.md', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/core.js', 'js/calc.js', 'js/db.js', 'js/api.js', 'js/food.js', 'js/plan.js', 'js/views.js', 'js/scanner.js', 'js/photos.js', 'js/ai.js', 'js/chat.js', 'js/localparse.js', 'js/restaurants.js', 'js/restaurant-data.js',
   'vendor/zxing-0.21.3.min.js', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];

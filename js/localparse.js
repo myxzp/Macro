@@ -30,6 +30,9 @@ export function parseWater(text) {
   if ((m = t.match(/(\d+(?:\.\d+)?)\s*(l|lit\w*|لتر)\b/))) return Math.round(+m[1] * 1000);
   if ((m = t.match(/(\d+(?:\.\d+)?)\s*(glass\w*|cups?|كوب|اكواب|أكواب|كاسات|كاس)/))) return Math.round(+m[1] * 250);
   if ((m = t.match(/(\d+(?:\.\d+)?)\s*(bottles?|قارور\w*|علب\w*)/))) return Math.round(+m[1] * 500);
+  if (/كوبين|كاسين|كاستين|كأسين/.test(t)) return 500;
+  if (/قارورتين|علبتين/.test(t)) return 1000;
+  if (/(^|\s)(لتر|ليتر)(\s|$)/.test(t)) return 1000;
   if (/\b(a|one) (glass|cup)\b|كوب ماء|كاسة ماء/.test(t)) return 250;
   if (/\b(a|one) bottle\b|قارورة/.test(t)) return 500;
   return null;

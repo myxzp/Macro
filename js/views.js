@@ -5,6 +5,7 @@ import {
   S, esc, fmt, g1, icon, macroDots, openSheet, sheetHead, toast, confirmBox, render, setKV, saveIn, removeIn,
   meals, mealById, settings, imperial, profile, activePlan, targets, dayEntries, dayWater, latestWeight, today,
   dayLabel, longDate, shortDate, kgOut, kgNum, kgIn, wUnit, mlOut, num, load, shareOrDownload, foodImage, photoUrl,
+  removeEntry, saveEntry, APP_VERSION,
 } from './core.js';
 import { aiReady, photoRead, openDescribe, usage } from './ai.js';
 import { openRestaurants } from './restaurants.js';
@@ -203,9 +204,9 @@ function openMealMenu(mealId) {
   sh.actions.tpl = async () => { await saveTemplate(mealId, d); sh.close(); };
   sh.actions.clear = async () => {
     sh.close();
-    for (const e of list) await removeIn('entries', 'entries', e.id);
+    for (const e of list) await removeEntry(e.id);
     render();
-    toast(`Cleared ${m.name}`, { label: 'Undo', run: async () => { for (const e of list) await saveIn('entries', S.entries, e); render(); } });
+    toast(`Cleared ${m.name}`, { label: 'Undo', run: async () => { for (const e of list) await saveEntry(e); render(); } });
   };
 }
 
@@ -426,6 +427,7 @@ export function renderSettings() {
 
     <div class="section-label">Your data</div>
     <section class="card list">
+      <button class="item" data-a="trash">${icon('trash')} Recently deleted${(S.kv.trash || []).length ? ` (${(S.kv.trash || []).length})` : ''}${icon('right', 'chev')}</button>
       <button class="item" data-a="csv">${icon('copy')} Export logs as CSV</button>
       <button class="item" data-a="backup">${icon('book')} Back up everything (JSON)</button>
       <label class="item" style="cursor:pointer">${icon('right')} Restore from a backup<input type="file" accept="application/json,.json" data-c="restore" class="sr"></label>
@@ -436,12 +438,27 @@ export function renderSettings() {
     ${standalone ? '' : `<div class="notice">${icon('warn')}<div><b>Add Macro to your Home Screen.</b> In Safari tap Share → “Add to Home Screen”, then always open it from the icon. The Home Screen app keeps its own data, separate from this Safari tab.</div></div>`}
 
     <div class="section-label">About</div>
-    <section class="card"><p class="sub" style="margin:0">Macro · version 1.10. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
+    <section class="card"><p class="sub" style="margin:0">Macro · version ${APP_VERSION}. <button class="btn small ghost" style="padding:0;min-height:32px" data-a="whatsnew">What's new</button><br> Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
     </div>`;
 }
 
 Object.assign(ACT, {
   myplan2: () => openMyPlan(),
+  whatsnew: () => openWhatsNew(),
+  trash: () => {
+    const sh = openSheet({
+      label: 'Recently deleted',
+      render: () => {
+        const items = [...(S.kv.trash || [])].filter(t => Date.now() - t.at < 30 * 864e5).reverse();
+        return `${sheetHead('Recently deleted')}<p class="sub" style="margin-top:-8px">Deleted log entries are kept for 30 days.</p>
+          <div class="card" style="padding-block:var(--s1)">${items.length ? items.map(t => `<div class="rowbtn" style="cursor:default"><div class="grow"><div class="name">${esc(t.entry.name)}</div><div class="meta">${esc(mealById(t.entry.meal).name)} · ${esc(dayLabel(t.entry.day))}, ${esc(shortDate(t.entry.day))} · ${fmt(t.entry.n.kcal)} kcal</div></div><button class="btn small" data-a="restore" data-id="${esc(t.entry.id)}">Restore</button></div>`).join('') : '<div class="empty-meal">Nothing deleted recently.</div>'}</div>`;
+      },
+    });
+    sh.actions.restore = async t => {
+      const it = (S.kv.trash || []).find(x => x.entry.id === t.dataset.id); if (!it) return;
+      await saveEntry(it.entry); sh.refresh(); render(); toast(`Restored ${it.entry.name} to ${dayLabel(it.entry.day)}`);
+    };
+  },
   aitest: async t => {
     const box = document.getElementById('aitestout');
     t.disabled = true; box.innerHTML = '<div class="skel"></div>';
@@ -493,3 +510,17 @@ export const CHANGE = {
     el.value = '';
   },
 };
+
+/** "What's new": renders CHANGELOG.md (cached for offline by the service worker). */
+export async function openWhatsNew() {
+  let md = '';
+  try { md = await (await fetch('CHANGELOG.md', { cache: 'no-cache' })).text(); } catch { md = ''; }
+  const inline = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  let html = '', inList = false;
+  for (const line of md.split('\n')) {
+    if (/^##\s/.test(line)) { if (inList) { html += '</ul></div>'; inList = false; } html += `<h3 style="margin-top:var(--s5)">${inline(line.replace(/^##\s*/, ''))}</h3>`; }
+    else if (/^\s*-\s/.test(line)) { if (!inList) { html += '<div class="card" style="margin-top:var(--s2)"><ul style="margin:0;padding-left:1.1em;display:grid;gap:6px">'; inList = true; } html += `<li${/^\s{2,}-/.test(line) ? ' style="margin-left:1em;list-style:circle"' : ''}>${inline(line.replace(/^\s*-\s*/, ''))}</li>`; }
+  }
+  if (inList) html += '</ul></div>';
+  openSheet({ label: "What's new", full: true, render: () => `${sheetHead("What's new")}${html || '<p class="sub">Could not load the changelog. Connect to the internet once and try again.</p>'}` });
+}

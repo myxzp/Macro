@@ -34,6 +34,7 @@ To update, upload the changed files to the repo again, replacing the old ones. R
 Everything is stored on your phone (IndexedDB) and nothing is sent anywhere except barcode and search lookups to Open Food Facts and USDA. iOS keeps Home Screen web app data, but deleting the app from the Home Screen deletes its data. Back up from Settings from time to time.
 
 ## For developers
+- **Every release:** bump `APP_VERSION` in `js/core.js` and `VERSION` in `sw.js` (both must change or phones keep the old copy), and add an entry at the top of `CHANGELOG.md`.
 - No build step, no frameworks. ES modules: `calc.js` (all maths, pure), `db.js` (IndexedDB, photos stored as compressed JPEG blobs), `photos.js` (capture, compression, viewer, diary), `ai.js` (Gemini photo reading: label → prefilled food, meal → editable estimate; finds the current Flash model automatically), `api.js` (OFF/USDA with timeouts, retries and rate limiting), `scanner.js` (BarcodeDetector or vendored ZXing 0.21.3), `core.js` (state and UI primitives), `food.js`, `plan.js`, `views.js`, `app.js`.
 - Tests: `node --test tests/calc.test.mjs` (Node 22+). They cover serving conversions, per-100 g scaling, recipe totals, BMR/TDEE/macros, safety floors, check-in logic, GTIN handling and the OFF/USDA mappers.
 - Run locally with `python3 -m http.server` in this folder and open http://localhost:8000. The camera needs https or localhost.

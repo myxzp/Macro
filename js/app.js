@@ -1,6 +1,6 @@
 // Boot, routing, global event delegation.
-import { S, load, setRenderer, render, openSheet, icon, setKV, profile, today } from './core.js';
-import { ACT, CHANGE, viewHost, renderToday, afterToday, renderSearch, renderProgress, afterProgress, renderSettings, afterSettings } from './views.js';
+import { S, load, setRenderer, render, openSheet, icon, setKV, profile, today, toast, APP_VERSION } from './core.js';
+import { openWhatsNew, ACT, CHANGE, viewHost, renderToday, afterToday, renderSearch, renderProgress, afterProgress, renderSettings, afterSettings } from './views.js';
 import { openScanner } from './food.js';
 import { openPlanWizard, runCheckIn } from './plan.js';
 import { openChat } from './chat.js';
@@ -119,6 +119,8 @@ async function boot() {
   await runCheckIn();
   draw(); net();
   if (!profile() && !S.kv.welcomed) welcome();
+  else if (S.kv.lastVersion && S.kv.lastVersion !== APP_VERSION) setTimeout(() => toast(`Updated to version ${APP_VERSION}`, { label: "What's new", run: openWhatsNew }), 900);
+  if (S.kv.lastVersion !== APP_VERSION) setKV('lastVersion', APP_VERSION);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 boot();

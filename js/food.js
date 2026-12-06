@@ -192,7 +192,7 @@ export function searchPanel(ctx) {
     const f = foodFor(t.dataset.k); if (!f) return;
     const p = defaultPortion(f);
     const e = await logFood(f, p.qty, p.unit, ctx.meal, ctx.day);
-    toast(`Added ${f.name} to ${mealName()}`, { label: 'Undo', run: async () => { await removeEntry(e.id); render(); paint(); } });
+    toast(`Added ${f.name} to ${mealName()}`, { label: 'Undo', run: async () => { await removeEntry(e.id, { trash: false }); render(); paint(); } });
     render(); paint();
   };
   A.offsearch = async () => {
