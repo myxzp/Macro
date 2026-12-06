@@ -3,6 +3,7 @@ import { S, load, setRenderer, render, openSheet, icon, setKV, profile, today } 
 import { ACT, CHANGE, viewHost, renderToday, afterToday, renderSearch, renderProgress, afterProgress, renderSettings, afterSettings } from './views.js';
 import { openScanner } from './food.js';
 import { openPlanWizard, runCheckIn } from './plan.js';
+import { openChat } from './chat.js';
 
 const app = document.getElementById('app');
 viewHost.el = app;
@@ -28,11 +29,20 @@ function draw() {
     clearTimeout(draw.t); draw.t = setTimeout(() => app.classList.remove('v-' + a), 700);
   }
   after?.();
+  fab();
   document.querySelectorAll('.tab').forEach(b => {
     if (b.dataset.tab === S.tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
 }
 setRenderer(draw);
+
+// Floating "Ask Macro" button on Today and Search.
+function fab() {
+  let b = document.querySelector('.fab');
+  const show = S.tab === 'today' || S.tab === 'search';
+  if (!show) { b?.remove(); return; }
+  if (!b) { b = document.createElement('button'); b.className = 'fab'; b.innerHTML = `${icon('chat')} Ask Macro`; b.setAttribute('aria-label', 'Ask Macro: tell the AI what you ate'); b.onclick = () => openChat(); document.body.appendChild(b); }
+}
 
 function go(tab) {
   if (tab === 'scan') return openScanner({});

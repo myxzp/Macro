@@ -178,6 +178,7 @@ export function searchPanel(ctx) {
       <button class="chip" data-a="newfood">${icon('edit')} New food</button>
       <button class="chip" data-a="recipe">${icon('book')} New recipe</button>
       <button class="chip" data-a="scan">${icon('barcode')} Scan</button>
+      <button class="chip" data-a="chat">${icon('chat')} Ask Macro</button>
       <button class="chip" data-a="rests">${icon('bowl')} Restaurants</button>
       <button class="chip" data-a="aiphoto">${icon('camera')} Photo of label or meal</button>
       <button class="chip" data-a="describe">${icon('edit')} Type what you ate</button>
@@ -206,6 +207,7 @@ export function searchPanel(ctx) {
   A.recipe = () => openRecipeEditor({});
   A.scan = () => openScanner({ meal: ctx.meal, day: ctx.day });
   A.aiphoto = () => photoRead({ meal: ctx.meal, day: ctx.day });
+  A.chat = () => import('./chat.js').then(m => m.openChat());
   A.rests = () => openRestaurants({ meal: ctx.meal, day: ctx.day, onDone: ctx.onDone });
   A.rest = t => { const r = findRestaurants(t.dataset.q, 20).find(x => x.id === t.dataset.id); if (r) openRestaurant(r, { meal: ctx.meal, day: ctx.day, onDone: ctx.onDone }); };
   A.describe = () => openDescribe({ meal: ctx.meal, day: ctx.day });

@@ -8,6 +8,8 @@ import {
 } from './core.js';
 import { pickImage, compress, savePhoto } from './photos.js';
 import { uid } from './db.js';
+import { parseSavedFoods } from './localparse.js';
+const normText = t => String(t).toLowerCase().replace(/[^\p{L}\p{N}.]+/gu, ' ').trim();
 
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
 export const aiKey = () => settings().aiKey || '';
@@ -18,25 +20,41 @@ export class AiError extends Error { constructor(kind, msg) { super(msg); this.k
 // ------------------------------------------------------------------ model discovery (names change often, so ask Google)
 
 const SKIP = /(lite|image|tts|live|audio|embed|robotics|translate|transcribe|omni|computer|thinking-exp|learnlm|gemma|aqa)/i;
+/** Available models, split into Flash (best quality) and Flash-Lite (much higher free daily allowance). Cached 7 days. */
 async function models(key) {
   const cached = S.kv.aiModels;
-  if (cached?.key === key && Date.now() - cached.at < 7 * 864e5 && cached.list?.length) return cached.list;
-  let list = [];
+  if (cached?.key === key && Date.now() - cached.at < 7 * 864e5 && cached.flash) return cached;
+  let flash = [], lite = [];
   try {
     const r = await fetch(`${BASE}/models?pageSize=200&key=${encodeURIComponent(key)}`);
     if (r.status === 400 || r.status === 403) throw new AiError('key', 'Google refused your AI key. Check it in Settings.');
     const j = await r.json();
     const all = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''));
     const ver = n => parseFloat((n.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
-    const flash = all.filter(n => /flash/i.test(n) && !SKIP.test(n));
-    flash.sort((a, b) => (/latest/.test(b) - /latest/.test(a)) || (/preview|exp/.test(a) - /preview|exp/.test(b)) || ver(b) - ver(a));
-    const lite = all.filter(n => /flash-lite/i.test(n) && !/image|tts|live|audio/i.test(n)).sort((a, b) => ver(b) - ver(a));
-    list = [...flash, ...lite];
+    const order = (a, b) => (/latest/.test(b) - /latest/.test(a)) || (/preview|exp/.test(a) - /preview|exp/.test(b)) || ver(b) - ver(a);
+    flash = all.filter(n => /flash/i.test(n) && !SKIP.test(n)).sort(order);
+    lite = all.filter(n => /flash-lite/i.test(n) && !/image|tts|live|audio/i.test(n)).sort(order);
   } catch (e) { if (e instanceof AiError) throw e; }
-  if (!list.length) list = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-flash-lite-latest'];
-  await setKV('aiModels', { key, at: Date.now(), list });
-  return list;
+  if (!flash.length) flash = ['gemini-flash-latest'];
+  if (!lite.length) lite = ['gemini-flash-lite-latest'];
+  const out = { key, at: Date.now(), flash: flash.slice(0, 2), lite: lite.slice(0, 2) };
+  await setKV('aiModels', out);
+  return out;
 }
+
+// ------------------------------------------------------------------ daily usage (Google's free limits reset at midnight Pacific = 11:00 Riyadh)
+
+export const quotaDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+export function usage() {
+  const u = S.kv.aiUsage;
+  return u?.day === quotaDay() ? u : { day: quotaDay(), n: 0, byModel: {}, exhausted: {}, saved: 0 };
+}
+async function bumpUsage(patch) {
+  const u = usage();
+  await setKV('aiUsage', { ...u, ...patch(u) });
+}
+export const noteSaved = () => bumpUsage(u => ({ saved: (u.saved || 0) + 1 }));
+const searchOff = () => (S.kv.aiNoSearchUntil || 0) > Date.now();
 
 const blobToBase64 = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
 
@@ -93,7 +111,7 @@ export async function analyse(blob, hint = '', saved = []) {
   const parts = blob
     ? [{ inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }, { text: PROMPT + (hint ? `\n\nThe user adds this correction or detail — follow it: "${hint.slice(0, 400)}"${weightsRule}` : '') + savedBlock(saved) }]
     : [{ text: `${TEXT_PROMPT}${savedBlock(saved)}\n\nThe user is eating: "${hint.slice(0, 800)}"` }];
-  return (await callGemini(parts, { effort: blob ? 'balanced' : 'fast' })).json;
+  return (await callGemini(parts, { effort: blob ? 'balanced' : 'fast', prefer: blob ? 'flash' : 'lite' })).json;
 }
 
 /**
@@ -106,17 +124,30 @@ const THINK = {
   fast: m => (/2\.5/.test(m) ? [{ thinkingBudget: 0 }, null] : [{ thinkingLevel: 'minimal' }, { thinkingBudget: 0 }, null]),
   balanced: m => (/2\.5/.test(m) ? [{ thinkingBudget: 512 }, null] : [{ thinkingLevel: 'low' }, { thinkingBudget: 512 }, null]),
 };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-export async function callGemini(parts, { search = false, effort = 'fast' } = {}) {
+/**
+ * One Gemini answer, spending as few requests of the free daily allowance as possible:
+ *  • text jobs use Flash-Lite first (far more free requests per day), photos use Flash first (more accurate);
+ *  • a model that says its daily allowance is used up is skipped until the 11:00 reset;
+ *  • Google Search is only tried when the key allows it (it's not in the free tier) — remembered for a week;
+ *  • settings a model rejects are remembered, so the same mistake is never paid for twice.
+ * Returns { json, sources, searched, model }.
+ */
+export async function callGemini(parts, { search = false, effort = 'fast', prefer = 'lite' } = {}) {
   const key = aiKey();
   if (!key) throw new AiError('nokey', 'Add your free Google AI key in Settings to use AI features.');
   if (!navigator.onLine) throw new AiError('offline', "You're offline. This needs the internet.");
-  const list = await models(key);
-  let last = null, useSearch = search, thinkIdx = null, simple = S.kv.aiSimple === true, triedSimple = S.kv.aiSimple === true;
-  for (let attempt = 0, mi = 0; attempt < 10 && mi < Math.min(4, list.length); attempt++) {
-    const m = list[mi];
+  const M = await models(key);
+  const ex = usage().exhausted || {};
+  const order = (prefer === 'flash' ? [M.flash[0], M.lite[0], M.flash[1], M.lite[1]] : [M.lite[0], M.flash[0], M.lite[1], M.flash[1]])
+    .filter((m, i, a) => m && a.indexOf(m) === i && !ex[m]).slice(0, 3);
+  if (!order.length) throw new AiError('rate', "Today's free AI allowance is used up. It resets at 11:00 (Saudi time). Everything you've saved still works without AI.");
+  let last = null, useSearch = search && !searchOff(), thinkIdx = null, mi = 0, rpmWaited = false;
+  let simple = S.kv.aiSimple === true, triedSimple = simple;
+  for (let attempt = 0; attempt < 8 && mi < order.length; attempt++) {
+    const m = order[mi];
     const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.1 } };
-    // Speed: limit the model's "thinking" (none for lookups, a little for photos). Remember what each model accepts.
     const variants = THINK[effort](m);
     const memo = (S.kv.aiThink || {})[`${m}:${effort}`];
     if (thinkIdx === null) thinkIdx = Number.isInteger(memo) && memo < variants.length ? memo : 0;
@@ -124,39 +155,46 @@ export async function callGemini(parts, { search = false, effort = 'fast' } = {}
     if (useSearch) body.tools = [{ google_search: {} }];
     else body.generationConfig.responseMimeType = 'application/json';
     const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), useSearch ? 25000 : 30000);
+    const next = () => { mi++; thinkIdx = null; };
     try {
+      await bumpUsage(u => ({ n: u.n + 1, byModel: { ...u.byModel, [m]: (u.byModel[m] || 0) + 1 } }));
       const r = await post(m, key, body, ctl.signal, simple);
       clearTimeout(timer);
       if (r.status === 400 || r.status === 403 || r.status === 401) {
         const t = await r.text();
         if (/location is not supported|not available in your country|region/i.test(t)) throw new AiError('key', "Google AI isn't available on this connection (Google blocks some regions and VPNs). Turn off any VPN, or try Wi-Fi instead of mobile data, then try again.");
         if (/API key|API_KEY|PERMISSION_DENIED|unregistered callers/i.test(t)) throw new AiError('key', 'Google refused your AI key. Check it in Settings → Photo reading (AI), or create a new one.');
-        if (variants[thinkIdx] && /think/i.test(t)) { thinkIdx++; continue; } // this model doesn't accept that setting: try the next
-        if (useSearch) { useSearch = false; continue; } // search not allowed for this key/model: answer without it
-        last = new AiError('server', `Google could not handle this request (${errText(t)}).`); mi++; thinkIdx = null; continue;
+        if (variants[thinkIdx] && /think/i.test(t)) { thinkIdx++; continue; }
+        if (useSearch) { useSearch = false; await setKV('aiNoSearchUntil', Date.now() + 7 * 864e5); continue; }
+        last = new AiError('server', `Google could not handle this request (${errText(t)}).`); next(); continue;
       }
-      if (r.status === 429 && useSearch) { useSearch = false; continue; } // search quota used up: answer from knowledge
-      if (r.status === 404) { last = new AiError('server', 'No suitable Google AI model was available.'); mi++; thinkIdx = null; continue; }
-      if (r.status === 429) { last = new AiError('rate', "Google's free limit is used up for now. Try again in a minute (or tomorrow if it keeps happening)."); mi++; thinkIdx = null; continue; }
-      if (r.status >= 500) { last = new AiError('server', 'Google AI is busy right now. Try again shortly.'); mi++; thinkIdx = null; continue; }
+      if (r.status === 429) {
+        const t = await r.text();
+        if (useSearch && /search|ground/i.test(t)) { useSearch = false; await setKV('aiNoSearchUntil', Date.now() + 7 * 864e5); continue; }
+        if (/per ?day|PerDay|daily/i.test(t)) { await bumpUsage(u => ({ exhausted: { ...u.exhausted, [m]: true } })); next(); continue; }
+        if (!rpmWaited) { rpmWaited = true; await sleep(4000); continue; } // per-minute limit: wait briefly, same model
+        last = new AiError('rate', 'Too many AI requests in a minute. Wait a moment and try again.'); next(); continue;
+      }
+      if (r.status === 404) { last = new AiError('server', 'No suitable Google AI model was available.'); next(); continue; }
+      if (r.status >= 500) { last = new AiError('server', 'Google AI is busy right now. Try again shortly.'); next(); continue; }
       const j = await r.json();
       const cand = j.candidates?.[0];
       const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
       const json = parseJson(text);
-      if (!json) { last = new AiError('server', 'The answer could not be read. Try again.'); mi++; thinkIdx = null; continue; }
-      if (S.kv.aiModels?.list?.[0] !== m) await setKV('aiModels', { ...S.kv.aiModels, list: [m, ...list.filter(x => x !== m)] });
+      if (!json) { last = new AiError('server', 'The answer could not be read. Try again.'); next(); continue; }
       if ((S.kv.aiThink || {})[`${m}:${effort}`] !== thinkIdx) await setKV('aiThink', { ...(S.kv.aiThink || {}), [`${m}:${effort}`]: thinkIdx });
       const sources = (cand?.groundingMetadata?.groundingChunks || []).map(c => c.web).filter(w => w?.uri).map(w => ({ title: String(w.title || '').slice(0, 60), uri: w.uri }));
-      return { json, sources, searched: useSearch };
+      return { json, sources, searched: useSearch, model: m };
     } catch (e) {
       clearTimeout(timer);
       if (e instanceof AiError && e.kind === 'key') throw e;
-      if (e.name === 'AbortError' && useSearch) { useSearch = false; continue; } // searching took too long: answer from knowledge
-      if (e.name === 'TypeError' && !triedSimple) { triedSimple = true; simple = true; continue; } // connection refused: retry the other way
+      if (e.name === 'AbortError' && useSearch) { useSearch = false; continue; }
+      if (e.name === 'TypeError' && !triedSimple) { triedSimple = true; simple = true; continue; }
       last = e.name === 'AbortError' ? new AiError('timeout', 'Google AI took too long. Try again.') : e instanceof AiError ? e : new AiError('server', navigator.onLine ? `Could not reach Google AI (${e.name}: ${String(e.message || '').slice(0, 60)}). Open Settings → Photo reading (AI) → Test to see why.` : "You're offline.");
-      mi++; thinkIdx = null;
+      next();
     }
   }
+  if (!order.some(m => !usage().exhausted[m])) throw new AiError('rate', "Today's free AI allowance is used up. It resets at 11:00 (Saudi time). Everything you've saved still works without AI.");
   throw last || new AiError('server', 'Something went wrong. Try again.');
 }
 
@@ -182,10 +220,11 @@ export async function diagnose() {
     else out.push(['Reach Google', `HTTP ${r.status}: ${errText(txt)}`, false]);
   } catch (e) { out.push(['Reach Google', `${e.name}: ${e.message} — something on this phone or network is blocking Google (content blocker, VPN, Private Relay or a network filter).`, false]); return out; }
   await setKV('aiModels', null);
-  const m = (await models(key))[0];
+  const m = (await models(key)).lite[0];
   for (const simple of [false, true]) {
     try {
       const t0 = performance.now();
+      await bumpUsage(u => ({ n: u.n + 1, byModel: { ...u.byModel, [m]: (u.byModel[m] || 0) + 1 } }));
       const r = await post(m, key, { contents: [{ role: 'user', parts: [{ text: 'Reply with JSON {"ok":true}' }] }], generationConfig: { responseMimeType: 'application/json' } }, undefined, simple);
       const txt = await r.text();
       out.push([`Ask ${m}${simple ? ' (backup way)' : ''}`, r.ok ? `OK in ${Math.round(performance.now() - t0)} ms` : `HTTP ${r.status}: ${errText(txt)}`, r.ok]);
@@ -297,7 +336,7 @@ export function openEstimate({ items, confidence, note, blob, meal, day, text = 
           <div class="grow"><div class="big num" style="font-size:2.2rem" id="et">${fmt(t.kcal.value)}</div><div class="sub">kcal estimated</div>
             <div style="margin-top:6px" id="em"><span class="dots"><span class="dot P">${fmt(t.protein.value)} g</span><span class="dot Cb">${fmt(t.carbs.value)} g</span><span class="dot F">${fmt(t.fat.value)} g</span></span></div></div></div>
         ${st.items.some(i => i.foodId) ? `<div class="notice good" style="margin-top:var(--s3)">${icon('check')}<div>Items marked <b>label</b> use the exact numbers from your saved labels.</div></div>` : ''}
-        <div class="notice" style="margin-top:var(--s3)">${icon('warn')}<div>An AI estimate${confidence ? ` (${esc(confidence)} confidence)` : ''}. ${blob ? 'Portions are guesses — type your real grams in the boxes below.' : 'Check the grams below.'} ${note ? esc(note) : ''}</div></div>
+        ${st.items.length && st.items.every(i => i.foodId) ? `<p class="sub" style="margin-top:var(--s2)">${esc(note || '')}</p>` : `<div class="notice" style="margin-top:var(--s3)">${icon('warn')}<div>An AI estimate${confidence ? ` (${esc(confidence)} confidence)` : ''}. ${blob ? 'Portions are guesses — type your real grams in the boxes below.' : 'Check the grams below.'} ${note ? esc(note) : ''}</div></div>`}
         <div class="card" style="margin-top:var(--s3);padding-block:var(--s1)" id="eitems">${rows()}</div>
         <form class="row-flex" style="margin-top:var(--s3)" data-submit="retry">
           <input class="input grow" placeholder="${blob ? 'Fix it: e.g. “rice 200 g, chicken 150 g”' : 'Change what you ate'}" aria-label="Correction or weights for the estimate" data-i="hint" value="${esc(st.hint)}">
@@ -398,10 +437,27 @@ export function openDescribe({ meal, day = S.day } = {}) {
     if (text.length < 2 || st.busy) return;
     st.busy = true; sh.el.querySelector('button.primary').disabled = true; sh.el.querySelector('button.primary').textContent = 'Working it out…';
     try {
+      // 1) saved foods with amounts → no AI needed
+      const loc = parseSavedFoods(text, [...S.foods.values()]);
+      if (loc?.length && loc.every(x => !x.food.portionOnly)) {
+        await noteSaved();
+        const items = loc.map(x => { const g = C.resolveAmount(x.food, x.qty, x.unit); return { foodId: x.food.id, name: x.food.name, grams: g, base: { grams: g, kcal: 0, protein: 0, carbs: 0, fat: 0 } }; });
+        sh.close(); openEstimate({ items, confidence: 'high', note: 'All from your saved labels — no AI used.', blob: null, meal: st.meal, day, text });
+        return;
+      }
+      // 2) the same text was worked out before → reuse it
+      const ck = normText(text), cache = S.kv.aiCache || {};
+      if (cache[ck] && Date.now() - cache[ck].at < 60 * 864e5 && cache[ck].items.every(i => !i.foodId || S.foods.has(i.foodId))) {
+        await noteSaved();
+        sh.close(); openEstimate({ items: structuredClone(cache[ck].items), confidence: cache[ck].confidence, note: 'Same as last time — no AI used.', blob: null, meal: st.meal, day, text });
+        return;
+      }
       const saved = savedFoods();
       const j = await analyse(null, text, saved);
       const items = mealItems(j, saved);
       if (!items.length) throw new AiError('empty', "Couldn't work out those foods. Try naming them more specifically.");
+      const keys = Object.keys(cache).sort((a, b) => cache[b].at - cache[a].at).slice(0, 149);
+      await setKV('aiCache', { ...Object.fromEntries(keys.map(k => [k, cache[k]])), [ck]: { at: Date.now(), items, confidence: j.confidence } });
       sh.close();
       openEstimate({ items, confidence: j.confidence, note: j.note, blob: null, meal: st.meal, day, text });
     } catch (e) {

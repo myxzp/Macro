@@ -35,7 +35,7 @@ Find this item's nutrition. Restaurants in Saudi Arabia publish calories on thei
 
 Reply with JSON only, no other text:
 {"name": string (menu name incl. size), "servingGrams": number|null, "kcal": number, "protein": number, "carbs": number, "fat": number, "sugar": number|null, "fibre": number|null, "sodiumMg": number|null, "kcalSource": "official"|"estimate", "macroSource": "official"|"estimate", "sourceName": string|null (e.g. the website or app), "note": string (one short sentence)}`;
-  return callGemini([{ text: prompt }], { search: true });
+  return callGemini([{ text: prompt }], { search: true, prefer: 'flash' }); // saved after, so worth the more accurate model
 }
 
 async function loadMenu(r) {

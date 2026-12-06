@@ -6,7 +6,7 @@ import {
   meals, mealById, settings, imperial, profile, activePlan, targets, dayEntries, dayWater, latestWeight, today,
   dayLabel, longDate, shortDate, kgOut, kgNum, kgIn, wUnit, mlOut, num, load, shareOrDownload, foodImage, photoUrl,
 } from './core.js';
-import { aiReady, photoRead, openDescribe } from './ai.js';
+import { aiReady, photoRead, openDescribe, usage } from './ai.js';
 import { openRestaurants } from './restaurants.js';
 import { addMealPhoto, thumbStrip, mealPhotos, openPhotoViewer, openPhotoDiary, allMealPhotoIds, storageUsed } from './photos.js';
 import {
@@ -158,6 +158,7 @@ Object.assign(ACT, {
       label: 'Meal photo',
       render: () => `${sheetHead(`${mealById(meal).name}`)}<div class="card list">
         <button class="item" data-a="est">${icon('bolt')}<div><b>Estimate calories from a photo</b><div class="sub">AI guesses each food and portion — you check and adjust${aiReady() ? '' : ' · needs a free key'}</div></div></button>
+        <button class="item" data-a="chat">${icon('chat')}<div><b>Tell Macro what you ate</b><div class="sub">Just type or speak it — the AI adds it for you</div></div></button>
         <button class="item" data-a="rest">${icon('bowl')}<div><b>Restaurant meal</b><div class="sub">Al Baik, Kudu, McDonald's, Starbucks… calories looked up for you</div></div></button>
         <button class="item" data-a="desc">${icon('edit')}<div><b>Type what you ate, with grams</b><div class="sub">e.g. “200 g rice, 150 g chicken” — macros worked out for you</div></div></button>
         <button class="item" data-a="label">${icon('book')}<div><b>Read a nutrition label</b><div class="sub">Copies the numbers from a pack into a new food</div></div></button>
@@ -166,6 +167,7 @@ Object.assign(ACT, {
     sh.actions.est = () => { sh.close(); photoRead({ mode: 'meal', meal, day }); };
     sh.actions.label = () => { sh.close(); photoRead({ mode: 'label', meal, day }); };
     sh.actions.desc = () => { sh.close(); openDescribe({ meal, day }); };
+    sh.actions.chat = () => { sh.close(); import('./chat.js').then(m => m.openChat()); };
     sh.actions.rest = () => { sh.close(); openRestaurants({ meal, day }); };
     sh.actions.only = () => { sh.close(); addMealPhoto(day, meal); };
   },
@@ -416,7 +418,8 @@ export function renderSettings() {
     <div class="section-label">Photo reading (AI)</div>
     <section class="card stack">
       <label class="field"><span>Google AI key (free)</span><input class="input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key" value="${esc(st.aiKey || '')}" data-c="aikey"></label>
-      <button class="btn small" data-a="aitest">${icon('check')} Test connection</button>
+      ${(() => { const u = usage(); const ex = Object.keys(u.exhausted || {}); return `<div class="sub">AI requests today: <b>${u.n}</b>${u.saved ? ` · ${u.saved} handled on your phone with no AI` : ''}${ex.length ? ` · used up today: ${ex.map(esc).join(', ')}` : ''}. Google's free daily allowance resets at 11:00 (Saudi time).</div>`; })()}
+      <button class="btn small" data-a="aitest">${icon('check')} Test connection (uses 1 request)</button>
       <div id="aitestout"></div>
       <p class="sub">Lets Macro read nutrition labels and estimate meals from photos. Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (Create API key → copy → paste here). Photos you read are sent to Google; on the free tier Google may use them to improve its products. The key stays on this phone.</p>
     </section>
@@ -433,7 +436,7 @@ export function renderSettings() {
     ${standalone ? '' : `<div class="notice">${icon('warn')}<div><b>Add Macro to your Home Screen.</b> In Safari tap Share → “Add to Home Screen”, then always open it from the icon. The Home Screen app keeps its own data, separate from this Safari tab.</div></div>`}
 
     <div class="section-label">About</div>
-    <section class="card"><p class="sub" style="margin:0">Macro · version 1.7. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
+    <section class="card"><p class="sub" style="margin:0">Macro · version 1.9. Product data © Open Food Facts contributors (ODbL). Generic food data: USDA FoodData Central (public domain). Plan calculations use Mifflin-St Jeor or Katch-McArdle and are general guidance, not medical advice.</p></section>
     </div>`;
 }
 

@@ -1,0 +1,245 @@
+// "Ask Macro": a chat assistant that understands what you ate and logs it for you.
+// Every change it makes is shown as a card with Undo. Uses the same Google AI key.
+import * as C from './calc.js';
+import {
+  S, esc, fmt, icon, openSheet, toast, render, setKV, saveEntry, removeEntry, saveIn, removeIn,
+  meals, mealById, targets, dayEntries, dayWater, latestWeight, today, settings, imperial, dayLabel,
+} from './core.js';
+import { callGemini, aiReady, openAiSetup, savedFoods, AiError, noteSaved } from './ai.js';
+import { parseWater, parseWeight, parseSavedFoods, mealFromText, dayOffsetFromText } from './localparse.js';
+import { RESTAURANTS } from './restaurant-data.js';
+const norm = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+import { uid } from './db.js';
+
+const MAX_KEEP = 60;
+const history = () => S.kv.chat || [];
+const saveHistory = h => setKV('chat', h.slice(-MAX_KEEP));
+
+function context(saved) {
+  const t = targets(), d = today();
+  const es = dayEntries(d);
+  const tot = k => Math.round(C.sumValue(es.map(e => e.n), k));
+  const water = dayWater(d).reduce((s, w) => s + w.ml, 0);
+  const now = new Date();
+  const lw = latestWeight();
+  const entryLine = e => `- id:${e.id} | ${e.day === d ? 'today' : 'yesterday'} | ${mealById(e.meal).name} | ${e.name} | ${Math.round(e.n.kcal || 0)} kcal, P${Math.round(e.n.protein || 0)} C${Math.round(e.n.carbs || 0)} F${Math.round(e.n.fat || 0)}`;
+  return `TODAY: ${d} (${now.toLocaleDateString('en', { weekday: 'long' })}), time ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}.
+USER'S MEALS (use these ids): ${meals().map(m => `${m.id} = ${m.name} (from ${String(Math.floor(m.start / 60)).padStart(2, '0')}:${String(m.start % 60).padStart(2, '0')})`).join('; ')}.
+DAILY TARGETS: ${t ? `${t.kcal} kcal, protein ${t.protein} g, carbs ${t.carbs} g, fat ${t.fat} g, water ${t.waterMl} ml` : 'not set up yet'}.
+EATEN TODAY: ${tot('kcal')} kcal, protein ${tot('protein')} g, carbs ${tot('carbs')} g, fat ${tot('fat')} g; water ${water} ml.
+LATEST WEIGHT: ${lw ? `${lw.kg} kg on ${lw.day}` : 'none'}. Units the user prefers: ${imperial() ? 'imperial (lb, fl oz)' : 'metric (kg, ml)'}.
+LOGGED ENTRIES (today and yesterday):
+${[...dayEntries(C.addDays(d, -1)), ...es].map(entryLine).join('\n') || '- none'}
+SAVED FOODS with exact label values (numbered):
+${saved.map((f, i) => `${i + 1}. ${f.name}${f.brand ? ' — ' + f.brand : ''}`).join('\n') || '- none'}`;
+}
+
+const RULES = `You are "Macro", the friendly nutrition assistant inside the user's calorie and macro tracking app. You can change their log by returning actions.
+
+Reply with JSON only:
+{"reply": string, "actions": [ ...zero or more actions... ]}
+
+Actions:
+- {"type":"log","meal": meal id,"dayOffset": 0 (today) or -1 (yesterday) … down to -7,"items":[{"name": string,"grams": number,"kcal": number,"protein": number,"carbs": number,"fat": number,"saved": number|null}]}
+- {"type":"water","ml": number,"dayOffset": 0}
+- {"type":"weight","kg": number}
+- {"type":"delete","entryIds":[string]}   (only ids from LOGGED ENTRIES)
+
+Rules:
+1. When the user says they ate or drank something (any tense, any language), add a "log" action. One item per food. Nutrition numbers are for the amount eaten.
+2. Use amounts the user gives exactly (g, ml, pieces, cups, spoons → convert to grams). If no amount is given, use a typical single portion and say what you assumed in the reply.
+3. If an item is clearly one of the SAVED FOODS, set "saved" to its number (exact label values will be used); still give grams and your best numbers.
+4. For restaurant items use the restaurant's published calories if you know them or can find them; otherwise estimate and say it's an estimate.
+5. Meal: use the meal the user names; otherwise pick by the current time and the meal start times.
+6. To change something already logged, delete the old entry and log the corrected one.
+7. Never invent foods the user didn't mention. If the message is too unclear to log, ask one short question and return no actions.
+8. Questions (remaining macros, what to eat, progress): answer from the numbers above, briefly, with concrete numbers and food ideas. Don't give medical advice.
+9. Keep "reply" short: 1–3 sentences. After logging, confirm what you added and how many kcal/protein are left today. Reply in the user's language (Arabic or English).`;
+
+async function ask(text) {
+  const saved = savedFoods();
+  const hist = history().slice(-12).map(m => `${m.role === 'user' ? 'User' : 'Macro'}: ${m.text}`).join('\n');
+  const prompt = `${RULES}\n\n${context(saved)}\n\nRECENT CONVERSATION:\n${hist || '(none)'}\n\nUser: ${text}`;
+  const t = norm(text), tc = t.replace(/\s/g, '');
+  const restaurantish = /restaurant|مطعم/i.test(text) || RESTAURANTS.some(r => {
+    const n = norm(r.name).replace(/\s/g, '');
+    return (n.length >= 3 && tc.includes(n)) || (r.ar && t.includes(norm(r.ar)));
+  });
+  const { json } = await callGemini([{ text: prompt }], { search: restaurantish, effort: 'fast' });
+  return { json, saved };
+}
+
+/** Simple messages are handled on the phone — no AI request used. */
+function understandLocally(text) {
+  const single = !/,|\band\b|\+|\n|\s+و\s*\S/i.test(text) && text.length < 80;
+  const day = dayOffsetFromText(text);
+  const leftLine = () => {
+    const t = targets(); if (!t) return '';
+    const es = dayEntries(today());
+    const kcal = Math.round(t.kcal - C.sumValue(es.map(e => e.n), 'kcal')), p = Math.round(t.protein - C.sumValue(es.map(e => e.n), 'protein'));
+    return ` You have ${fmt(Math.max(0, kcal))} kcal and ${fmt(Math.max(0, p))} g protein left today.`;
+  };
+  const ml = single ? parseWater(text) : null;
+  if (ml && ml <= 5000) return { actions: [{ type: 'water', ml, dayOffset: day }], reply: () => `Logged ${fmt(ml)} ml of water — today: ${fmt(dayWater(today()).reduce((s, w) => s + w.ml, 0))} ml.` };
+  const kg = single ? parseWeight(text, imperial()) : null;
+  if (kg) return { actions: [{ type: 'weight', kg }], reply: () => `Saved your weight: ${fmt(kg, 1)} kg.` };
+  const items = parseSavedFoods(text, [...S.foods.values()]);
+  if (items?.length) {
+    const meal = mealFromText(text, meals()) || C.mealForTime(meals()).id;
+    return { actions: [{ type: 'logLocal', meal, dayOffset: day, items }], reply: () => `Added from your saved labels.${leftLine()}` };
+  }
+  return null;
+}
+
+const n0 = v => { const x = typeof v === 'string' ? parseFloat(v) : v; return Number.isFinite(x) && x >= 0 ? x : 0; };
+
+/** Carry out the AI's actions. Returns a summary card + an undo function. */
+async function apply(actions, saved) {
+  const undo = [], lines = [];
+  const { logFood } = await import('./food.js');
+  for (const a of Array.isArray(actions) ? actions : []) {
+    const off = Math.max(-7, Math.min(0, Math.round(n0(-a.dayOffset) ? a.dayOffset : 0) || 0));
+    const day = C.addDays(today(), off);
+    if (a.type === 'logLocal') {
+      const meal = meals().some(m => m.id === a.meal) ? a.meal : C.mealForTime(meals()).id;
+      for (const it of a.items) {
+        const e = await logFood(it.food, it.qty, it.unit, meal, day);
+        undo.push(() => removeEntry(e.id));
+        lines.push(`${icon('plus')} <b>${esc(e.name)}</b> · ${esc(it.unit === 'base' ? `${fmt(it.qty)} ${it.food.basis}` : `${fmt(it.qty, 2)} × ${e.unitLabel}`)} → ${esc(mealById(meal).name)}${off ? ` (${esc(dayLabel(day))})` : ''} <span class="sub">${fmt(e.n.kcal)} kcal · from your label</span>`);
+      }
+    } else if (a.type === 'log' && Array.isArray(a.items)) {
+      const meal = meals().some(m => m.id === a.meal) ? a.meal : C.mealForTime(meals()).id;
+      for (const it of a.items) {
+        const grams = n0(it.grams);
+        const food = Number.isInteger(+it.saved) && saved[+it.saved - 1];
+        let e;
+        if (food && grams > 0 && !food.portionOnly) e = await logFood(food, Math.round(grams * 10) / 10, 'base', meal, day);
+        else {
+          const n = C.emptyNutrients();
+          for (const k of ['kcal', 'protein', 'carbs', 'fat']) n[k] = Math.round(n0(it[k]) * 10) / 10;
+          if (!(n.kcal > 0)) continue;
+          e = { id: uid(), day, at: Date.now(), meal, foodId: null, name: String(it.name || 'Food').slice(0, 60), brand: null, qty: 1, unit: 'quick', unitLabel: `AI chat${grams ? ` · ${Math.round(grams)} g` : ''}`, amount: grams, n, quick: true, estimate: true };
+          await saveEntry(e);
+        }
+        undo.push(() => removeEntry(e.id));
+        lines.push(`${icon('plus')} <b>${esc(e.name)}</b>${grams ? ` · ${Math.round(grams)} g` : ''} → ${esc(mealById(meal).name)}${off ? ` (${esc(dayLabel(day))})` : ''} <span class="sub">${fmt(e.n.kcal)} kcal${food ? ' · from your label' : ''}</span>`);
+      }
+    } else if (a.type === 'water' && n0(a.ml) > 0 && n0(a.ml) <= 5000) {
+      const w = { id: uid(), day, at: Date.now(), ml: Math.round(n0(a.ml)) };
+      await saveIn('water', S.water, w);
+      undo.push(() => removeIn('water', 'water', w.id));
+      lines.push(`${icon('drop')} Water +${fmt(w.ml)} ml`);
+    } else if (a.type === 'weight' && n0(a.kg) >= 25 && n0(a.kg) <= 350) {
+      const w = { id: uid(), day: today(), at: Date.now(), kg: +n0(a.kg).toFixed(2) };
+      await saveIn('weights', S.weights, w);
+      undo.push(() => removeIn('weights', 'weights', w.id));
+      lines.push(`${icon('scale')} Weight ${fmt(w.kg, 1)} kg`);
+      import('./plan.js').then(p => p.runCheckIn());
+    } else if (a.type === 'delete' && Array.isArray(a.entryIds)) {
+      for (const id of a.entryIds) {
+        const e = S.entries.find(x => x.id === id);
+        if (!e) continue;
+        await removeEntry(id);
+        undo.push(() => saveEntry(e));
+        lines.push(`${icon('trash')} Removed <b>${esc(e.name)}</b> <span class="sub">${fmt(e.n.kcal)} kcal</span>`);
+      }
+    }
+  }
+  if (lines.length) render();
+  return { lines, undo };
+}
+
+// ------------------------------------------------------------------ UI
+
+const SUGGEST = [
+  'I had 2 eggs and a slice of toast for breakfast',
+  'How much protein do I have left today?',
+  'Log 500 ml of water',
+  'What should I eat for dinner to hit my protein?',
+];
+
+export function openChat() {
+  if (!aiReady()) return openAiSetup();
+  const st = { busy: false };
+  const undos = new Map(); // message id → undo fns (this session only)
+  const bubble = m => {
+    if (m.role === 'user') return `<div class="msg me">${esc(m.text)}</div>`;
+    return `<div class="msg ai">${esc(m.text)}${m.local ? '<span class="sub" style="display:block;font-size:.72rem;margin-top:4px">Done on your phone · no AI used</span>' : ''}${m.card ? `<div class="msg-card">${m.card}${undos.has(m.id) ? `<button class="btn small ghost" data-a="undo" data-id="${esc(m.id)}">Undo</button>` : m.undone ? '<span class="sub">Undone</span>' : ''}</div>` : ''}</div>`;
+  };
+  const sh = openSheet({
+    label: 'Ask Macro', full: true, cls: 'chat-wrap',
+    render: () => {
+      const h = history();
+      return `<div class="sheet-head"><h2>Ask Macro</h2>${h.length ? `<button class="btn small ghost" data-a="clear">Clear</button>` : ''}<button class="icon-btn" data-a="close" aria-label="Close">${icon('close')}</button></div>
+        <div class="chat-log" id="log" aria-live="polite">
+          ${h.length ? h.map(bubble).join('') : `<div class="msg ai">Hi! Tell me what you ate or drank — like “200 g chicken and a cup of rice for lunch” — and I'll add it. You can also ask how much you have left, or for meal ideas.</div>
+            <div class="chips" style="flex-wrap:wrap;margin-top:var(--s2)">${SUGGEST.map(s => `<button class="chip" data-a="sug">${esc(s)}</button>`).join('')}</div>`}
+          ${st.busy ? '<div class="msg ai typing" aria-label="Macro is typing"><i></i><i></i><i></i></div>' : ''}
+        </div>
+        <form class="chat-bar" data-submit="send">
+          <textarea class="input" id="ct" rows="1" placeholder="Message Macro…" aria-label="Message" enterkeyhint="send"></textarea>
+          ${'webkitSpeechRecognition' in window || 'SpeechRecognition' in window ? `<button type="button" class="icon-btn" data-a="mic" aria-label="Speak">${micIcon}</button>` : ''}
+          <button class="icon-btn tint" aria-label="Send" ${st.busy ? 'disabled' : ''}>${icon('right')}</button>
+        </form>`;
+    },
+  });
+  const scroll = () => { const l = sh.el.querySelector('#log'); if (l) l.scrollTop = l.scrollHeight; };
+  const refresh = () => { const v = sh.el.querySelector('#ct')?.value || ''; sh.refresh(); const t = sh.el.querySelector('#ct'); t.value = v; grow(t); scroll(); };
+  const grow = t => { t.style.height = 'auto'; t.style.height = Math.min(120, t.scrollHeight) + 'px'; };
+  sh.el.addEventListener('input', e => { if (e.target.id === 'ct') grow(e.target); });
+  sh.el.addEventListener('keydown', e => { if (e.target.id === 'ct' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sh.actions.send(); } });
+  async function send(text) {
+    text = text.trim();
+    if (!text || st.busy) return;
+    const h = history();
+    h.push({ id: uid(), role: 'user', text, at: Date.now() });
+    await saveHistory(h);
+    st.busy = true; refresh();
+    let msg;
+    try {
+      const local = understandLocally(text);
+      if (local) {
+        const { lines, undo } = await apply(local.actions, []);
+        if (lines.length) {
+          await noteSaved();
+          msg = { id: uid(), role: 'ai', text: local.reply(), card: lines.join('<br>'), at: Date.now(), local: true };
+          if (undo.length) undos.set(msg.id, undo);
+          const h2 = history(); h2.push(msg); await saveHistory(h2);
+          st.busy = false; refresh(); return;
+        }
+      }
+      const { json, saved } = await ask(text);
+      const { lines, undo } = await apply(json.actions, saved);
+      msg = { id: uid(), role: 'ai', text: String(json.reply || (lines.length ? 'Done.' : "Sorry, I didn't get that.")).slice(0, 800), card: lines.length ? lines.join('<br>') : '', at: Date.now() };
+      if (undo.length) undos.set(msg.id, undo);
+    } catch (e) {
+      if (e.kind === 'nokey') { st.busy = false; sh.close(); return openAiSetup(); }
+      msg = { id: uid(), role: 'ai', text: e.message || 'Something went wrong. Try again.', at: Date.now() };
+    }
+    const h2 = history(); h2.push(msg); await saveHistory(h2);
+    st.busy = false; refresh();
+  }
+  sh.actions.send = () => { const t = sh.el.querySelector('#ct'); const v = t.value; t.value = ''; send(v); };
+  sh.actions.sug = t => send(t.textContent);
+  sh.actions.clear = async () => { await setKV('chat', []); undos.clear(); refresh(); };
+  sh.actions.undo = async t => {
+    const fns = undos.get(t.dataset.id); if (!fns) return;
+    for (const f of fns.reverse()) await f();
+    undos.delete(t.dataset.id);
+    const h = history().map(m => (m.id === t.dataset.id ? { ...m, undone: true } : m)); await saveHistory(h);
+    render(); refresh(); toast('Undone');
+  };
+  sh.actions.mic = () => {
+    const R = window.SpeechRecognition || window.webkitSpeechRecognition;
+    try {
+      const r = new R(); r.lang = /[؀-ۿ]/.test(history().slice(-1)[0]?.text || '') ? 'ar-SA' : (navigator.language || 'en-US'); r.interimResults = false;
+      r.onresult = e => { const v = e.results[0][0].transcript; const t = sh.el.querySelector('#ct'); t.value = (t.value ? t.value + ' ' : '') + v; grow(t); };
+      r.onerror = () => toast('Voice input not available. Use the mic on your keyboard instead.');
+      r.start(); toast('Listening…');
+    } catch { toast('Voice input not available. Use the mic on your keyboard instead.'); }
+  };
+  setTimeout(scroll, 50);
+  return sh;
+}
+
+const micIcon = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
