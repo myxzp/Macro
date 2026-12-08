@@ -1,5 +1,13 @@
 # Macro changelog
 
+## 1.11.3 — 9 Dec 2026
+- **Fixed: "Too many AI requests in a minute" when looking up restaurant items.**
+  - If Google refuses the web search part of a request (common on free keys), Macro now asks again straight away without search, instead of giving up. It remembers this for a week, so it doesn't happen on every lookup.
+  - When Google really does ask Macro to slow down, the app waits as long as Google says (up to a minute), shows a "Retrying by itself…" message, and tries again on its own.
+  - A model that Google gives your free key no allowance for is skipped for a week, and the app moves on to another model.
+- **One AI request at a time.** Loading a menu and tapping an item no longer hit Google together.
+- **Clearer messages.** If something still fails, the error shows Google's own reason. Settings → Photo reading (AI) also shows Google's last message, to make problems easier to spot.
+
 ## 1.11.2 — 6 Dec 2026
 - **Changelog and What's new screen.** Every update is now listed here. You can read it in the app under Settings → About → What's new, and from your next update on, the app tells you when an update arrives.
 
