@@ -37,7 +37,7 @@ async function models(key) {
   } catch (e) { if (e instanceof AiError) throw e; }
   if (!flash.length) flash = ['gemini-flash-latest'];
   if (!lite.length) lite = ['gemini-flash-lite-latest'];
-  const out = { key, at: Date.now(), flash: flash.slice(0, 2), lite: lite.slice(0, 2) };
+  const out = { key, at: Date.now(), flash: flash.slice(0, 3), lite: lite.slice(0, 3) };
   await setKV('aiModels', out);
   return out;
 }
@@ -55,6 +55,28 @@ async function bumpUsage(patch) {
 }
 export const noteSaved = () => bumpUsage(u => ({ saved: (u.saved || 0) + 1 }));
 const searchOff = () => (S.kv.aiNoSearchUntil || 0) > Date.now();
+/** Models Google gives this key no free allowance for (limit 0) — skipped for a week. */
+const blocked = () => { const b = S.kv.aiBlocked || {}; return Object.fromEntries(Object.entries(b).filter(([, until]) => until > Date.now())); };
+async function noteError(model, status, msg) { await setKV('aiLastError', { at: Date.now(), model, status, msg: String(msg).slice(0, 200) }); }
+
+/** Reads Google's 429 answer: which limit was hit, how long Google asks us to wait, and its own wording. */
+export function quotaInfo(t) {
+  let j = null; try { j = JSON.parse(t); } catch { /* plain text */ }
+  const msg = String(j?.error?.message || t || '');
+  const det = Array.isArray(j?.error?.details) ? j.error.details : [];
+  const viol = det.flatMap(d => (Array.isArray(d.violations) ? d.violations : []));
+  const all = `${msg} ${viol.map(v => `${v.quotaId || ''} ${v.quotaMetric || ''}`).join(' ')}`;
+  const ri = det.find(d => /RetryInfo/.test(d['@type'] || ''))?.retryDelay;
+  const w = ri ? parseFloat(ri) : parseFloat((msg.match(/retry in ([\d.]+)\s*s/i) || [])[1]);
+  return {
+    msg: errText(t),
+    wait: Number.isFinite(w) ? Math.ceil(w) : null,
+    daily: /per ?day|PerDay|daily/i.test(all),
+    minute: /per ?minute|PerMinute/i.test(all),
+    search: /search|ground/i.test(all),
+    zero: /limit:\s*0\b/i.test(msg) || viol.some(v => String(v.quotaValue) === '0'),
+  };
+}
 
 const blobToBase64 = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
 
@@ -134,18 +156,26 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
  *  • settings a model rejects are remembered, so the same mistake is never paid for twice.
  * Returns { json, sources, searched, model }.
  */
-export async function callGemini(parts, { search = false, effort = 'fast', prefer = 'lite' } = {}) {
+// One request at a time, so a menu load and an item lookup never hit Google's per-minute limit together.
+let queue = Promise.resolve();
+export function callGemini(parts, opts) {
+  const p = queue.then(() => callGeminiNow(parts, opts));
+  queue = p.catch(() => {});
+  return p;
+}
+
+async function callGeminiNow(parts, { search = false, effort = 'fast', prefer = 'lite' } = {}) {
   const key = aiKey();
   if (!key) throw new AiError('nokey', 'Add your free Google AI key in Settings to use AI features.');
   if (!navigator.onLine) throw new AiError('offline', "You're offline. This needs the internet.");
   const M = await models(key);
-  const ex = usage().exhausted || {};
-  const order = (prefer === 'flash' ? [M.flash[0], M.lite[0], M.flash[1], M.lite[1]] : [M.lite[0], M.flash[0], M.lite[1], M.flash[1]])
-    .filter((m, i, a) => m && a.indexOf(m) === i && !ex[m]).slice(0, 3);
+  const ex = { ...(usage().exhausted || {}), ...blocked() };
+  const order = (prefer === 'flash' ? [M.flash[0], M.lite[0], M.flash[1], M.lite[1], M.flash[2], M.lite[2]] : [M.lite[0], M.flash[0], M.lite[1], M.flash[1], M.lite[2], M.flash[2]])
+    .filter((m, i, a) => m && a.indexOf(m) === i && !ex[m]).slice(0, 4);
   if (!order.length) throw new AiError('rate', "Today's free AI allowance is used up. It resets at 11:00 (Saudi time). Everything you've saved still works without AI.");
-  let last = null, useSearch = search && !searchOff(), thinkIdx = null, mi = 0, rpmWaited = false;
+  let last = null, useSearch = search && !searchOff(), thinkIdx = null, mi = 0, waitedFor = {};
   let simple = S.kv.aiSimple === true, triedSimple = simple;
-  for (let attempt = 0; attempt < 8 && mi < order.length; attempt++) {
+  for (let attempt = 0; attempt < 12 && mi < order.length; attempt++) {
     const m = order[mi];
     const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.1 } };
     const variants = THINK[effort](m);
@@ -169,13 +199,27 @@ export async function callGemini(parts, { search = false, effort = 'fast', prefe
         last = new AiError('server', `Google could not handle this request (${errText(t)}).`); next(); continue;
       }
       if (r.status === 429) {
-        const t = await r.text();
-        if (useSearch && /search|ground/i.test(t)) { useSearch = false; await setKV('aiNoSearchUntil', Date.now() + 7 * 864e5); continue; }
-        if (/per ?day|PerDay|daily/i.test(t)) { await bumpUsage(u => ({ exhausted: { ...u.exhausted, [m]: true } })); next(); continue; }
-        if (!rpmWaited) { rpmWaited = true; await sleep(4000); continue; } // per-minute limit: wait briefly, same model
-        last = new AiError('rate', 'Too many AI requests in a minute. Wait a moment and try again.'); next(); continue;
+        const q = quotaInfo(await r.text());
+        await noteError(m, 429, q.msg);
+        // Search is the usual culprit on free keys: drop it (remembered) and ask again without it.
+        if (useSearch && (q.search || q.zero || !q.minute)) {
+          useSearch = false;
+          if (q.search || q.zero) await setKV('aiNoSearchUntil', Date.now() + 7 * 864e5);
+          continue;
+        }
+        if (q.zero) { await setKV('aiBlocked', { ...blocked(), [m]: Date.now() + 7 * 864e5 }); last = new AiError('rate', `Google gives your free key no allowance for ${m}.`); next(); continue; }
+        if (q.daily) { await bumpUsage(u => ({ exhausted: { ...u.exhausted, [m]: true } })); next(); continue; }
+        // Per-minute limit: wait as long as Google asks (up to a minute), then retry the same model once.
+        const w = Math.min(Math.max(q.wait ?? 15, 3), 60);
+        if (!waitedFor[m]) {
+          waitedFor[m] = true;
+          toast(`Google asked Macro to slow down. Retrying by itself in ${w} s…`);
+          await sleep(w * 1000 + 500);
+          continue;
+        }
+        last = new AiError('rate', `Google is limiting AI requests right now (${q.msg}). Try again in a minute.`); next(); continue;
       }
-      if (r.status === 404) { last = new AiError('server', 'No suitable Google AI model was available.'); next(); continue; }
+      if (r.status === 404) { await noteError(m, 404, 'model not found'); last = new AiError('server', 'No suitable Google AI model was available.'); next(); continue; }
       if (r.status >= 500) { last = new AiError('server', 'Google AI is busy right now. Try again shortly.'); next(); continue; }
       const j = await r.json();
       const cand = j.candidates?.[0];
@@ -194,7 +238,8 @@ export async function callGemini(parts, { search = false, effort = 'fast', prefe
       next();
     }
   }
-  if (!order.some(m => !usage().exhausted[m])) throw new AiError('rate', "Today's free AI allowance is used up. It resets at 11:00 (Saudi time). Everything you've saved still works without AI.");
+  const ex2 = { ...(usage().exhausted || {}), ...blocked() };
+  if (!order.some(m => !ex2[m])) throw new AiError('rate', "Today's free AI allowance is used up. It resets at 11:00 (Saudi time). Everything you've saved still works without AI.");
   throw last || new AiError('server', 'Something went wrong. Try again.');
 }
 

@@ -420,6 +420,7 @@ export function renderSettings() {
     <section class="card stack">
       <label class="field"><span>Google AI key (free)</span><input class="input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key" value="${esc(st.aiKey || '')}" data-c="aikey"></label>
       ${(() => { const u = usage(); const ex = Object.keys(u.exhausted || {}); return `<div class="sub">AI requests today: <b>${u.n}</b>${u.saved ? ` · ${u.saved} handled on your phone with no AI` : ''}${ex.length ? ` · used up today: ${ex.map(esc).join(', ')}` : ''}. Google's free daily allowance resets at 11:00 (Saudi time).</div>`; })()}
+      ${(() => { const e = S.kv.aiLastError; if (!e || Date.now() - e.at > 864e5) return ''; return `<div class="sub">Last message from Google (${new Date(e.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}, ${esc(e.model || '')}): ${esc(e.msg || '')}</div>`; })()}
       <button class="btn small" data-a="aitest">${icon('check')} Test connection (uses 1 request)</button>
       <div id="aitestout"></div>
       <p class="sub">Lets Macro read nutrition labels and estimate meals from photos. Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (Create API key → copy → paste here). Photos you read are sent to Google; on the free tier Google may use them to improve its products. The key stays on this phone.</p>

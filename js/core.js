@@ -2,7 +2,7 @@
 import * as C from './calc.js';
 import * as DB from './db.js';
 
-export const APP_VERSION = '1.11.2';
+export const APP_VERSION = '1.11.3';
 
 export const S = {
   foods: new Map(), entries: [], water: [], weights: [], templates: [], plans: [], photos: [], kv: {},
